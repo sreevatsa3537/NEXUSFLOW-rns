@@ -5,7 +5,7 @@ export type TrafficLevel = 'low' | 'medium' | 'high' | 'closed'
 export interface Intersection {
   id: string
   name: string
-  x: number       // SVG canvas x (0-100)
+  x: number       // City-map x coordinate (0-100)
   y: number       // SVG canvas y (0-100)
   isEmergency?: boolean
 }
@@ -31,6 +31,15 @@ export const TRAFFIC_MULT: Record<TrafficLevel, number> = {
   high: 3.0,
 }
 
+export const DEFAULT_SPEED_KMH = 40
+export const VEHICLE_SPEED_MULTIPLIER = 1.5
+export const VEHICLE_SPEED_KMH = DEFAULT_SPEED_KMH * VEHICLE_SPEED_MULTIPLIER
+
+export function getTravelTimeSeconds(road: Road): number {
+  if (road.trafficLevel === 'closed') return Infinity
+  return road.distance / VEHICLE_SPEED_KMH * 3600 * TRAFFIC_MULT[road.trafficLevel]
+}
+
 export function createGraph(intersections: Intersection[], roads: Road[]): Graph {
   return {
     intersections: new Map(intersections.map(i => [i.id, i])),
@@ -43,10 +52,8 @@ export function getAdjList(g: Graph): Map<string, { to: string; road: Road }[]> 
   for (const i of g.intersections.keys()) adj.set(i, [])
   for (const road of g.roads) {
     if (road.trafficLevel === 'closed') continue
-    adj.get(road.from)!.push({ to: road.to, road })
-    // undirected
-    const rev = g.roads.find(r => r.from === road.to && r.to === road.from)
-    if (rev) adj.get(road.to)!.push({ to: road.from, road: rev })
+    adj.get(road.from)?.push({ to: road.to, road })
+    adj.get(road.to)?.push({ to: road.from, road })
   }
   return adj
 }

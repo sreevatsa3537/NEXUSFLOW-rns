@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react'
-import { motion, useMotionValue, useSpring, useTransform } from 'framer-motion'
+import { useRef } from 'react'
+import { motion, useMotionValue, useSpring } from 'framer-motion'
 
 interface MagnetButtonProps {
   children: React.ReactNode
@@ -8,32 +8,43 @@ interface MagnetButtonProps {
 }
 
 export function MagnetButton({ children, onClick, className = '' }: MagnetButtonProps) {
-  const ref = useRef<HTMLButtonElement>(null)
+  const ref = useRef<HTMLDivElement>(null)
+  const bounds = useRef<DOMRect | null>(null)
   const x = useMotionValue(0)
   const y = useMotionValue(0)
   const springX = useSpring(x, { stiffness: 200, damping: 20 })
   const springY = useSpring(y, { stiffness: 200, damping: 20 })
 
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (!ref.current) return
-    const r = ref.current.getBoundingClientRect()
-    const cx = r.left + r.width / 2
-    const cy = r.top + r.height / 2
-    x.set((e.clientX - cx) * 0.28)
-    y.set((e.clientY - cy) * 0.28)
+  const handlePointerEnter = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType !== 'mouse') return
+    bounds.current = ref.current?.getBoundingClientRect() ?? null
   }
-  const handleMouseLeave = () => { x.set(0); y.set(0) }
+
+  const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const rect = bounds.current
+    if (event.pointerType !== 'mouse' || !rect) return
+    const cx = rect.left + rect.width / 2
+    const cy = rect.top + rect.height / 2
+    x.set((event.clientX - cx) * 0.28)
+    y.set((event.clientY - cy) * 0.28)
+  }
+  const handlePointerLeave = () => {
+    bounds.current = null
+    x.set(0)
+    y.set(0)
+  }
 
   return (
-    <motion.button
+    <motion.div
       ref={ref}
       style={{ x: springX, y: springY }}
-      onMouseMove={handleMouseMove}
-      onMouseLeave={handleMouseLeave}
+      onPointerEnter={handlePointerEnter}
+      onPointerMove={handlePointerMove}
+      onPointerLeave={handlePointerLeave}
       onClick={onClick}
       className={className}
     >
       {children}
-    </motion.button>
+    </motion.div>
   )
 }

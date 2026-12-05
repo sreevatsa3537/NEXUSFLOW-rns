@@ -1,12 +1,12 @@
 import { useState, useCallback, useEffect } from 'react'
-import type { Graph, PathResult, TrafficLevel } from '../engine/graph'
-import { dijkstra, findAlternativePath } from '../engine/dijkstra'
+import type { Graph, Road } from '../engine/graph'
+import { dijkstra, explainPath, findAlternativePath } from '../engine/dijkstra'
 
 interface RouteState {
   path: string[]
-  edges: import('../engine/graph').Road[]
+  edges: Road[]
   altPath: string[]
-  altEdges: import('../engine/graph').Road[]
+  altEdges: Road[]
   explanation: string
   disconnected: boolean
 }
@@ -16,7 +16,7 @@ export function useReroute(
   start: string,
   dest: string,
   useDistance: boolean,
-  emergencyMode: boolean,
+  _emergencyMode: boolean,
 ) {
   const [route, setRoute] = useState<RouteState>({
     path: [], edges: [], altPath: [], altEdges: [], explanation: '', disconnected: false,
@@ -40,7 +40,7 @@ export function useReroute(
       setRoute({
         path: fallback.path, edges: fallback.edges,
         altPath: [], altEdges: [],
-        explanation: fallback.explanation,
+        explanation: explainPath(fallback, !useDistance, false),
         disconnected: false,
       })
       return

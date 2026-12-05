@@ -1,48 +1,55 @@
 import { motion } from 'framer-motion'
-import { Activity, Route, Edit3, Home, Zap } from 'lucide-react'
+import { Activity, Home, Zap } from 'lucide-react'
+import { Button } from '../ui/button'
 import type { ScenarioKey } from '../../engine/presets'
-import { SCENARIO_DESCRIPTIONS } from '../../engine/presets'
 
-interface Props {
-  useDistance: boolean
-  setUseDistance: (v: boolean) => void
-  emergencyMode: boolean
-  setEmergencyMode: (v: boolean) => void
-  editMode: boolean
-  toggleEdit: () => void
-  onBack: () => void
-  scenarioKey: ScenarioKey | null
-  onScenario: (key: ScenarioKey) => void
-}
+const MotionButton = motion.create(Button)
 
 const SCENARIOS: ScenarioKey[] = ['rush-hour', 'bridge-accident', 'hospital-emergency', 'reset-city']
+const SCENARIO_LABELS: Record<ScenarioKey, string> = {
+  'rush-hour': 'Rush Hour',
+  'bridge-accident': 'Bridge Accident',
+  'hospital-emergency': 'Hospital Emergency',
+  'reset-city': 'Reset City',
+}
 
 export function TopBar({
   useDistance, setUseDistance,
   emergencyMode, setEmergencyMode,
-  editMode, toggleEdit,
   onBack, scenarioKey, onScenario,
-}: Props) {
+}: {
+  useDistance: boolean
+  setUseDistance: (v: boolean) => void
+  emergencyMode: boolean
+  setEmergencyMode: (v: boolean) => void
+  onBack: () => void
+  scenarioKey: ScenarioKey | null
+  onScenario: (key: ScenarioKey) => void
+}) {
   return (
     <motion.div
       initial={{ y: -64, opacity: 0 }}
       animate={{ y: 0, opacity: 1 }}
       transition={{ duration: 0.5, ease: [0.16, 1, 0.3, 1] }}
-      className="glass fixed top-0 left-0 right-0 z-50 flex items-center justify-between px-5 py-3"
+      className="glass simulation-toolbar fixed inset-x-0 top-0 z-50 grid items-center gap-3 px-4 py-3 sm:px-5"
       style={{ borderRadius: 0 }}
     >
       {/* Left: back + title */}
-      <div className="flex items-center gap-4">
-        <button
+      <div className="toolbar-brand flex min-w-0 items-center gap-3">
+        <MotionButton
+          variant="ghost"
+          size="sm"
           onClick={onBack}
-          className="flex items-center gap-2 text-sm transition-opacity hover:opacity-80"
-          style={{ color: 'var(--c-muted)', fontFamily: 'var(--f-display)' }}
+          whileHover={{ y: -1 }}
+          whileTap={{ scale: 0.96 }}
+          className="toolbar-overview-button gap-2 font-normal"
+          style={{ fontFamily: 'var(--f-display)' }}
         >
           <Home size={15} />
           <span className="hidden sm:inline">Overview</span>
-        </button>
-        <div className="w-px h-5" style={{ background: 'var(--c-border)' }} />
-        <div className="flex items-center gap-2">
+        </MotionButton>
+        <div className="h-6 w-px shrink-0" style={{ background: 'var(--c-border)' }} />
+        <div className="flex items-center gap-2 whitespace-nowrap">
           <Activity size={16} style={{ color: 'var(--c-cyan)' }} />
           <span style={{ fontFamily: 'var(--f-mono)', fontWeight: 600, fontSize: '0.95rem', color: 'var(--c-text)', letterSpacing: '0.05em' }}>
             NEXUSFLOW
@@ -51,81 +58,81 @@ export function TopBar({
       </div>
 
       {/* Centre: routing mode toggle */}
-      <div className="flex items-center gap-3">
-        <span style={{ fontSize: '0.78rem', color: 'var(--c-muted)' }}>Shortest</span>
-        <button
-          onClick={() => setUseDistance(!useDistance)}
-          className="relative flex items-center w-20 h-7 rounded-full transition-all"
-          style={{ background: useDistance ? 'rgba(0,240,255,0.15)' : 'rgba(245,158,11,0.15)', border: '1px solid rgba(255,255,255,0.1)' }}
-        >
-          {/* Thumb */}
-          <motion.div
-            animate={{ x: useDistance ? 48 : 2 }}
-            transition={{ type: 'spring', stiffness: 400, damping: 28 }}
-            className="absolute w-5 h-5 rounded-full"
-            style={{ background: useDistance ? 'var(--c-cyan)' : 'var(--c-amber)' }}
-          />
-          {/* Labels */}
-          <span style={{ fontSize: '0.65rem', color: 'var(--c-muted)', marginLeft: '1.5rem', fontFamily: 'var(--f-mono)' }}>
-            km
-          </span>
-          <span style={{ fontSize: '0.65rem', color: 'var(--c-muted)', marginLeft: '0.3rem', fontFamily: 'var(--f-mono)' }}>
-            ⏱
-          </span>
-        </button>
-        <span style={{ fontSize: '0.78rem', color: 'var(--c-muted)' }}>Fastest</span>
-
-        <div className="w-px h-5 mx-2" style={{ background: 'var(--c-border)' }} />
-
-        {/* Emergency mode */}
-        <button
+      <div className="toolbar-controls flex items-center justify-center gap-2">
+        <div className="route-mode-toggle" role="group" aria-label="Route optimization mode">
+          <MotionButton
+            variant="ghost"
+            size="sm"
+            onClick={() => setUseDistance(true)}
+            aria-pressed={useDistance}
+            whileHover={{ y: -1 }}
+            whileTap={{ scale: 0.96 }}
+            className="route-mode-option"
+          >
+            {useDistance && (
+              <motion.span
+                layoutId="route-mode-highlight"
+                className="route-mode-highlight route-mode-highlight--distance"
+                transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              />
+            )}
+            <span className={`route-mode-label ${useDistance ? 'route-mode-label--active-distance' : ''}`}>Distance</span>
+          </MotionButton>
+          <MotionButton
+            variant="ghost"
+            size="sm"
+            onClick={() => setUseDistance(false)}
+            aria-pressed={!useDistance}
+            whileHover={{ y: -1 }}
+            whileTap={{ scale: 0.96 }}
+            className="route-mode-option"
+          >
+            {!useDistance && (
+              <motion.span
+                layoutId="route-mode-highlight"
+                className="route-mode-highlight route-mode-highlight--fastest"
+                transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              />
+            )}
+            <span className={`route-mode-label ${!useDistance ? 'route-mode-label--active-fastest' : ''}`}>Fastest</span>
+          </MotionButton>
+        </div>
+        <MotionButton
+          variant={emergencyMode ? 'destructive' : 'outline'}
+          size="default"
           onClick={() => setEmergencyMode(!emergencyMode)}
-          className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all"
-          style={{
-            background: emergencyMode ? 'rgba(255,42,95,0.2)' : 'transparent',
-            border: `1px solid ${emergencyMode ? '#FF2A5F' : 'rgba(255,255,255,0.1)'}`,
-            color: emergencyMode ? '#FF2A5F' : 'var(--c-muted)',
-            fontFamily: 'var(--f-display)',
-          }}
+          aria-pressed={emergencyMode}
+          whileHover={{ y: -1 }}
+          whileTap={{ scale: 0.96 }}
+          className={`toolbar-emergency-button gap-2 font-semibold ${emergencyMode ? 'toolbar-emergency-button--active' : ''}`}
+          style={{ fontFamily: 'var(--f-display)' }}
         >
-          <Zap size={13} />
+          <motion.span
+            animate={emergencyMode ? { scale: [1, 1.16, 1] } : { scale: 1 }}
+            transition={emergencyMode ? { duration: 1.2, repeat: Infinity } : { duration: 0.2 }}
+          >
+            <Zap size={16} />
+          </motion.span>
           <span>Emergency</span>
-        </button>
-
-        {/* Edit mode */}
-        <button
-          onClick={toggleEdit}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all"
-          style={{
-            background: editMode ? 'rgba(56,189,248,0.15)' : 'transparent',
-            border: `1px solid ${editMode ? '#38BDF8' : 'rgba(255,255,255,0.1)'}`,
-            color: editMode ? '#38BDF8' : 'var(--c-muted)',
-            fontFamily: 'var(--f-display)',
-          }}
-        >
-          <Edit3 size={12} />
-          <span>Edit</span>
-        </button>
+        </MotionButton>
       </div>
 
-      {/* Right: scenario quick-select */}
-      <div className="hidden md:flex items-center gap-1.5">
-        {SCENARIOS.map(key => (
-          <button
-            key={key}
-            onClick={() => onScenario(key)}
-            className="px-2.5 py-1 rounded-md text-xs transition-all"
-            style={{
-              background: scenarioKey === key ? 'rgba(0,240,255,0.15)' : 'transparent',
-              border: `1px solid ${scenarioKey === key ? 'rgba(0,240,255,0.4)' : 'rgba(255,255,255,0.08)'}`,
-              color: scenarioKey === key ? 'var(--c-cyan)' : 'var(--c-muted)',
-              fontFamily: 'var(--f-mono)',
-            }}
-            title={SCENARIO_DESCRIPTIONS[key]}
-          >
-            {key.replace('-', ' ')}
-          </button>
-        ))}
+      <div className="toolbar-scenario flex justify-end">
+        <select
+          aria-label="Traffic scenario"
+          className="toolbar-select"
+          value={scenarioKey ?? ''}
+          onChange={event => {
+            const key = event.target.value as ScenarioKey | ''
+            if (key) onScenario(key)
+          }}
+          style={{ fontFamily: 'var(--f-mono)' }}
+        >
+          <option value="">Normal traffic</option>
+          {SCENARIOS.map(key => (
+            <option key={key} value={key}>{SCENARIO_LABELS[key]}</option>
+          ))}
+        </select>
       </div>
     </motion.div>
   )
