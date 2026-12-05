@@ -1,0 +1,122 @@
+/* ─── Hallmark · theme: custom · idea: "NEXUSFLOW — tactical HUD traffic routing simulation" · vibe: tactical urban night, dark glass dashboard ─── */
+
+@import "tailwindcss";
+
+:root {
+  /* Palette */
+  --c-bg:           #090D16;
+  --c-surface:      #111827;
+  --c-border:       rgba(255, 255, 255, 0.08);
+  --c-cyan:         #00F0FF;
+  --c-emerald:      #10B981;
+  --c-amber:        #F59E0B;
+  --c-crimson:      #EF4444;
+  --c-slate:        #475569;
+  --c-siren-red:    #FF2A5F;
+  --c-siren-blue:   #38BDF8;
+  --c-text:         #E2E8F0;
+  --c-muted:        #64748B;
+  --c-glass:        rgba(17, 24, 39, 0.80);
+
+  /* Type scale (Space Grotesk + JetBrains Mono) */
+  --f-display:  'Space Grotesk', sans-serif;
+  --f-mono:      'JetBrains Mono', monospace;
+
+  /* Motion */
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-out:    cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast:    150ms;
+  --dur-mid:     300ms;
+  --dur-slow:    500ms;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html {
+  font-family: var(--f-display);
+  background: var(--c-bg);
+  color: var(--c-text);
+  -webkit-font-smoothing: antialiased;
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  overflow-x: clip;
+  background: var(--c-bg);
+}
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-track { background: var(--c-bg); }
+::-webkit-scrollbar-thumb { background: var(--c-slate); border-radius: 3px; }
+
+/* Focus ring */
+:focus-visible {
+  outline: 2px solid var(--c-cyan);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* ─── Glass card ─── */
+.glass {
+  background: var(--c-glass);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--c-border);
+}
+
+/* ─── Glows ─── */
+.glow-cyan    { box-shadow: 0 0 20px rgba(0,240,255,0.35); }
+.glow-emerald { box-shadow: 0 0 16px rgba(16,185,129,0.3); }
+.glow-amber   { box-shadow: 0 0 14px rgba(245,158,11,0.3); }
+.glow-crimson { box-shadow: 0 0 18px rgba(239,68,68,0.4); }
+
+/* ─── Traffic colours ─── */
+.traffic-low    { color: var(--c-emerald); stroke: var(--c-emerald); }
+.traffic-medium { color: var(--c-amber);   stroke: var(--c-amber);   }
+.traffic-high   { color: var(--c-crimson); stroke: var(--c-crimson); }
+.traffic-closed { color: var(--c-slate);    stroke: var(--c-slate);    }
+
+/* ─── Siren halo ─── */
+@keyframes siren-halo {
+  0%, 100% { opacity: 0.9; stroke: var(--c-siren-red); }
+  50%       { opacity: 0.9; stroke: var(--c-siren-blue); }
+}
+
+/* ─── Grid background pattern ─── */
+.city-grid {
+  background-image:
+    linear-gradient(rgba(0,240,255,0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0,240,255,0.04) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+/* ─── Ambient dot ─── */
+@keyframes dot-move {
+  0%   { opacity: 0; }
+  10%  { opacity: 1; }
+  90%  { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+/* ─── Road flow animation ─── */
+@keyframes road-flow {
+  from { stroke-dashoffset: 24; }
+  to   { stroke-dashoffset: 0;   }
+}
+
+/* ─── Pulse ring ─── */
+@keyframes pulse-ring {
+  0%   { transform: scale(1);   opacity: 0.8; }
+  100% { transform: scale(2.4); opacity: 0;   }
+}
+
+/* ─── Reduce motion ─── */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
