@@ -1,5 +1,5 @@
 import { motion, AnimatePresence } from 'framer-motion'
-import { useEffect, useRef } from 'react'
+import type { CSSProperties } from 'react'
 
 /**
  * BlurText — reveals text with a blur-to-sharp stagger animation.
@@ -11,16 +11,18 @@ export function BlurText({
   delay = 0,
   duration = 0.7,
   splitBy = '\n',
+  style,
 }: {
   text: string
   className?: string
   delay?: number
   duration?: number
   splitBy?: string
+  style?: CSSProperties
 }) {
   const lines = text.split(splitBy)
   return (
-    <span className={`inline-flex flex-col gap-1 ${className}`} aria-label={text}>
+    <span className={`inline-flex flex-col gap-1 ${className}`} aria-label={text} style={style}>
       <AnimatePresence>
         {lines.map((line, li) => (
           <motion.span

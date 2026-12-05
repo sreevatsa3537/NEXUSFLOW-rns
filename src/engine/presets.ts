@@ -1,6 +1,6 @@
 // ─── City Preset: 12 intersections + ~20 weighted roads ───────────────────────
 
-import type { Graph, Intersection, Road, TrafficLevel } from './graph'
+import type { Graph, Intersection, Road } from './graph'
 import { createGraph } from './graph'
 
 export const CITY_INTERSECTIONS: Intersection[] = [

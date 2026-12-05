@@ -1,7 +1,7 @@
 // ─── Dijkstra + Alternative Path ─────────────────────────────────────────────
 
-import type { Graph, Road, TrafficLevel } from './graph'
-import { TRAFFIC_MULT, getAdjList, getEdge } from './graph'
+import type { Graph, Road } from './graph'
+import { getAdjList, getEdge, getTravelTimeSeconds } from './graph'
 
 export interface PathResult {
   path: string[]           // intersection ids
@@ -16,7 +16,7 @@ function buildWeight(
 ): number {
   if (road.trafficLevel === 'closed') return Infinity
   if (useDistance) return road.distance
-  return road.distance * TRAFFIC_MULT[road.trafficLevel]
+  return getTravelTimeSeconds(road)
 }
 
 export function dijkstra(
@@ -71,7 +71,7 @@ export function dijkstra(
   return {
     path,
     distance: edges.reduce((s, r) => s + r.distance, 0),
-    travelTime: edges.reduce((s, r) => s + r.distance * TRAFFIC_MULT[r.trafficLevel], 0),
+    travelTime: edges.reduce((s, road) => s + getTravelTimeSeconds(road), 0),
     edges,
   }
 }
@@ -106,8 +106,10 @@ export function findAlternativePath(
     const alt = dijkstra(g, start, end, useDistance)
     edge.trafficLevel = savedLevel
 
-    if (alt && alt.travelTime < bestTime) {
-      bestTime = alt.travelTime
+    if (!alt) continue
+    const score = useDistance ? alt.distance : alt.travelTime
+    if (score < bestTime) {
+      bestTime = score
       best = alt
     }
   }

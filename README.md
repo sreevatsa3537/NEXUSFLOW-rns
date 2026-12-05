@@ -1,32 +1,20 @@
-# React + TypeScript + Vite
+# NEXUSFLOW
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+NEXUSFLOW is a real-time urban traffic-routing simulation built with React, TypeScript, and Three.js. Plan a trip by choosing a source and destination, then watch the vehicle travel through a procedural 3D city with curved roads, traffic, buildings, and trees.
 
-Currently, two official plugins are available:
+## Run locally
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```sh
+npm install
+npm run dev
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+## Simulation
+
+- Choose distinct source and destination intersections before entering the map.
+- Switch between fastest-time and shortest-distance routing.
+- Use the traffic scenario selector or select a road to change its traffic state.
+- Toggle emergency mode to prioritize emergency routing.
+- The main vehicle runs at 60 km/h (1.5× the original 40 km/h simulation speed).
+
+Run `npm run build` for a production build and `npm run lint` for lint checks.

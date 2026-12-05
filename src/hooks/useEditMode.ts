@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef } from 'react'
-import type { Graph, Intersection, Road, TrafficLevel } from '../engine/graph'
+import type { Graph, Intersection, TrafficLevel } from '../engine/graph'
 
 interface EditState {
   enabled: boolean
