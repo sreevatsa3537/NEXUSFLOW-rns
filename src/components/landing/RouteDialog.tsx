@@ -36,9 +36,9 @@ export function RouteDialog({
   const isNextStop = mode === 'next-stop'
   const [start, setStart] = useState(initialStart)
   const [destination, setDestination] = useState('')
-  const [dissolveRect, setDissolveRect] = useState<DOMRect | null>(null)
+  const [dissolveTarget, setDissolveTarget] = useState<HTMLElement | null>(null)
   const cardWrapperRef = useRef<HTMLDivElement>(null)
-  const isDissolving = dissolveRect !== null
+  const isDissolving = dissolveTarget !== null
   const canSubmit = Boolean(start && destination && start !== destination && !isDissolving)
 
   const nextStopSuggestions = CITY_INTERSECTIONS.filter(node => node.id !== start).slice(0, 4)
@@ -46,10 +46,10 @@ export function RouteDialog({
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!canSubmit) return
-    const rect = cardWrapperRef.current?.getBoundingClientRect() ?? null
+    const targetEl = cardWrapperRef.current
     onSubmit(start, destination)
-    if (rect) {
-      setDissolveRect(rect)
+    if (targetEl) {
+      setDissolveTarget(targetEl)
     } else {
       onTransitionComplete()
     }
@@ -61,32 +61,32 @@ export function RouteDialog({
         className="fixed inset-0 z-[100] flex items-center justify-center px-4 py-8"
         initial={{ opacity: 0, backgroundColor: 'rgba(3, 7, 13, 0.78)', backdropFilter: 'blur(12px)' }}
         animate={{
-          opacity: isDissolving ? 0 : 1,
+          opacity: 1,
           backgroundColor: isDissolving ? 'rgba(3, 7, 13, 0)' : 'rgba(3, 7, 13, 0.78)',
           backdropFilter: isDissolving ? 'blur(0px)' : 'blur(12px)',
         }}
         exit={{ opacity: 0, transition: { duration: 0.25 } }}
-        transition={{ duration: isDissolving ? 0.55 : 0.3, ease: [0.16, 1, 0.3, 1] }}
+        transition={{
+          duration: isDissolving ? 1.05 : 0.3,
+          delay: isDissolving ? 0.12 : 0,
+          ease: [0.16, 1, 0.3, 1],
+        }}
         onClick={event => {
           if (event.target === event.currentTarget && !isDissolving) onCancel()
         }}
       >
+        {/* Keep the modal crisp and stationary while the synchronized evaporation mask eats across it */}
         <motion.section
           role="dialog"
           aria-modal="true"
           aria-labelledby="route-dialog-title"
           className="relative w-full max-w-lg"
           initial={{ opacity: 0, y: 24, scale: 0.96 }}
-          animate={{
-            opacity: isDissolving ? 0 : 1,
-            y: isDissolving ? -10 : 0,
-            scale: isDissolving ? 0.985 : 1,
-            filter: isDissolving ? 'blur(12px)' : 'blur(0px)',
-          }}
-          transition={{ duration: isDissolving ? 0.32 : 0.35, ease: [0.16, 1, 0.3, 1] }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
           onClick={event => event.stopPropagation()}
         >
-          <div ref={cardWrapperRef}>
+          <div ref={cardWrapperRef} className="will-change-[mask-image]">
             <Card className="relative overflow-hidden rounded-3xl border-cyan-400/25 bg-[#0a1220]/90 p-6 shadow-[0_24px_80px_rgba(0,0,0,0.68)] sm:p-8">
               <div className="mb-2 flex items-start justify-between gap-4">
                 <div className="flex size-12 items-center justify-center rounded-2xl border border-cyan-300/25 bg-cyan-300/10 text-cyan-300 shadow-[0_0_24px_rgba(0,240,255,0.16)]">
@@ -229,10 +229,10 @@ export function RouteDialog({
         </motion.section>
       </motion.div>
 
-      {dissolveRect && (
+      {dissolveTarget && (
         <ParticleDissolve
-          rect={dissolveRect}
-          duration={1000}
+          targetElement={dissolveTarget}
+          duration={1280}
           onComplete={onTransitionComplete}
         />
       )}
