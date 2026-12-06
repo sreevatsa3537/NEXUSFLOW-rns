@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import type { MouseEvent } from 'react'
 import * as CANNON from 'cannon-es'
 import * as THREE from 'three'
@@ -26,29 +26,60 @@ interface RoadVisual {
   flowLine: THREE.Mesh
 }
 
+interface BuildingBounds {
+  minX: number
+  maxX: number
+  minZ: number
+  maxZ: number
+  maxY: number
+}
+
 interface TrafficVehicle {
   object: THREE.Group
   body: CANNON.Body
+  roadId: string
   curve: THREE.Curve<THREE.Vector3>
+  curveLength: number
   phase: number
-  speed: number
+  baseSpeed: number
+  currentSpeed: number
   direction: 1 | -1
   laneOffset: number
+  currentLaneOffset: number
   yaw: number
+  waitingToRespawn: boolean
+}
+
+interface PullOverBay {
+  center: THREE.Vector3
+  tangent: THREE.Vector3
+  right: THREE.Vector3
+  yaw: number
+  side: 1 | -1
+  lateralOffset: number
+}
+
+interface RouteData {
+  curve: THREE.CatmullRomCurve3
+  totalLength: number
+  pullOverBay: PullOverBay
 }
 
 const WORLD_SCALE = 0.55
-const ROAD_WIDTH = 2.1
+const ROAD_WIDTH = 2.8
+const LANE_OFFSET = 0.68
 const ROAD_SURFACE_Y = 0.035
-const MAIN_CAR_SCALE = 0.78
-const MAIN_CAR_COLLIDER = new CANNON.Vec3(1.05, 0.3, 0.56)
+const MAIN_CAR_SCALE = 0.62
+const MAIN_CAR_COLLIDER = new CANNON.Vec3(0.84, 0.25, 0.44)
 const TRAFFIC_CAR_COLLIDER = new CANNON.Vec3(0.52, 0.22, 0.28)
 const PHYSICS_UP = new CANNON.Vec3(0, 1, 0)
 const PHYSICS_STEP = 1 / 60
+const CAMERA_BUILDING_MARGIN = 0.85
+const PULL_OVER_LATERAL = ROAD_WIDTH / 2 + 0.92
 
 const BUILDING_LOTS = [
   { x: 8, y: 29, w: 6, d: 5, floors: 15 },
-  { x: 84, y: 28, w: 6, d: 5, floors: 19 },
+  { x: 89, y: 24, w: 6, d: 5, floors: 19 },
   { x: 8, y: 61, w: 7, d: 6, floors: 17 },
   { x: 91, y: 72, w: 7, d: 5, floors: 13 },
   { x: 40, y: 8, w: 6, d: 5, floors: 12 },
@@ -63,15 +94,15 @@ const BUILDING_LOTS = [
   { x: 34, y: 96, w: 5, d: 4, floors: 14 },
   { x: 18, y: 10, w: 6, d: 5, floors: 8 },
   { x: 68, y: 9, w: 7, d: 5, floors: 12 },
-  { x: 77, y: 32, w: 5, d: 6, floors: 10 },
+  { x: 73, y: 36, w: 5, d: 5, floors: 10 },
   { x: 7, y: 72, w: 6, d: 5, floors: 11 },
-  { x: 38, y: 90, w: 6, d: 5, floors: 9 },
+  { x: 38, y: 91, w: 6, d: 5, floors: 9 },
   { x: 70, y: 91, w: 7, d: 5, floors: 14 },
   { x: 95, y: 64, w: 5, d: 6, floors: 8 },
   { x: 4, y: 12, w: 4, d: 5, floors: 7 },
   { x: 96, y: 90, w: 5, d: 4, floors: 10 },
   { x: 31, y: 6, w: 5, d: 4, floors: 9 },
-  { x: 62, y: 53, w: 5, d: 5, floors: 8 },
+  { x: 63, y: 57, w: 5, d: 5, floors: 8 },
 ]
 
 const TRAFFIC_COLORS = {
@@ -122,6 +153,24 @@ function toWorldPosition(intersections: ReadonlyMap<string, Intersection>, nodeI
     0.08,
     (node.y - 50) * WORLD_SCALE,
   )
+}
+
+function sampleRoadCurves(
+  intersections: ReadonlyMap<string, Intersection>,
+  roads: Road[],
+): Array<{ roadId: string; points: THREE.Vector3[] }> {
+  return roads.flatMap(road => {
+    const from = toWorldPosition(intersections, road.from)
+    const to = toWorldPosition(intersections, road.to)
+    if (!from || !to) return []
+    const curve = makeRoadCurve(from, to, road.id)
+    const samples = Math.max(12, Math.ceil(curve.getLength() * 1.5))
+    const points: THREE.Vector3[] = []
+    for (let i = 0; i <= samples; i++) {
+      points.push(curve.getPointAt(i / samples))
+    }
+    return [{ roadId: road.id, points }]
+  })
 }
 
 function createCar() {
@@ -292,7 +341,7 @@ function createCar() {
   ]
   for (const motionBlurGroup of motionBlurGroups) car.add(motionBlurGroup)
 
-  return { car, bodyMaterial, beacon, wheelGroups, frontWheelGroups, motionBlurGroups }
+  return { car, bodyMaterial, tailLightMaterial, beacon, wheelGroups, frontWheelGroups, motionBlurGroups }
 }
 
 function createCarAfterimage(
@@ -324,7 +373,11 @@ function createCarAfterimage(
   return afterimage
 }
 
-function addCityBuildings(scene: THREE.Scene) {
+function addCityBuildings(
+  scene: THREE.Scene,
+  roadSamples: Array<{ roadId: string; points: THREE.Vector3[] }>,
+): BuildingBounds[] {
+  const boundsList: BuildingBounds[] = []
   const windowPlacements: Array<{ position: THREE.Vector3; rotationY: number; color: THREE.Color }> = []
   const floorBands: Array<{ x: number; y: number; z: number; width: number; depth: number }> = []
   const windowGeometry = new THREE.BoxGeometry(0.28, 0.3, 0.045)
@@ -336,13 +389,50 @@ function addCityBuildings(scene: THREE.Scene) {
     metalness: 0.2,
   })
   const dummy = new THREE.Object3D()
+  const roadClearance = ROAD_WIDTH / 2 + 0.55
+
+  const overlapsAnyRoad = (cx: number, cz: number, halfW: number, halfD: number): THREE.Vector3 | null => {
+    for (const road of roadSamples) {
+      for (const pt of road.points) {
+        const dx = Math.max(Math.abs(pt.x - cx) - halfW, 0)
+        const dz = Math.max(Math.abs(pt.z - cz) - halfD, 0)
+        if (dx * dx + dz * dz < roadClearance * roadClearance) {
+          return pt
+        }
+      }
+    }
+    return null
+  }
 
   BUILDING_LOTS.forEach((lot, index) => {
     const width = lot.w * WORLD_SCALE
     const depth = lot.d * WORLD_SCALE
     const height = lot.floors * 0.55
-    const x = (lot.x - 50) * WORLD_SCALE
-    const z = (lot.y - 50) * WORLD_SCALE
+    const podiumHalfW = (width + 0.48) / 2
+    const podiumHalfD = (depth + 0.48) / 2
+    let x = (lot.x - 50) * WORLD_SCALE
+    let z = (lot.y - 50) * WORLD_SCALE
+
+    // Nudge building clear of widened curved roads if necessary
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const hitPoint = overlapsAnyRoad(x, z, podiumHalfW, podiumHalfD)
+      if (!hitPoint) break
+      const pushX = x - hitPoint.x
+      const pushZ = z - hitPoint.z
+      const len = Math.hypot(pushX, pushZ) || 1
+      x += (pushX / len) * 0.9
+      z += (pushZ / len) * 0.9
+    }
+    if (overlapsAnyRoad(x, z, podiumHalfW, podiumHalfD)) return
+
+    boundsList.push({
+      minX: x - podiumHalfW - CAMERA_BUILDING_MARGIN,
+      maxX: x + podiumHalfW + CAMERA_BUILDING_MARGIN,
+      minZ: z - podiumHalfD - CAMERA_BUILDING_MARGIN,
+      maxZ: z + podiumHalfD + CAMERA_BUILDING_MARGIN,
+      maxY: height + 1.45,
+    })
+
     const sideMaterial = new THREE.MeshStandardMaterial({
       color: index % 3 === 0 ? 0x31546c : 0x28465e,
       roughness: 0.6,
@@ -421,58 +511,63 @@ function addCityBuildings(scene: THREE.Scene) {
     }
   })
 
-  const bandMesh = new THREE.InstancedMesh(
-    new THREE.BoxGeometry(1, 1, 1),
-    new THREE.MeshStandardMaterial({ color: 0x7291a5, roughness: 0.52, metalness: 0.42 }),
-    floorBands.length,
-  )
-  floorBands.forEach((band, index) => {
-    dummy.position.set(band.x, band.y, band.z)
-    dummy.scale.set(band.width, 0.045, band.depth)
-    dummy.updateMatrix()
-    bandMesh.setMatrixAt(index, dummy.matrix)
-  })
-  bandMesh.instanceMatrix.needsUpdate = true
-  bandMesh.castShadow = false
-  bandMesh.receiveShadow = true
-  scene.add(bandMesh)
+  if (floorBands.length > 0) {
+    const bandMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      new THREE.MeshStandardMaterial({ color: 0x7291a5, roughness: 0.52, metalness: 0.42 }),
+      floorBands.length,
+    )
+    floorBands.forEach((band, index) => {
+      dummy.position.set(band.x, band.y, band.z)
+      dummy.scale.set(band.width, 0.045, band.depth)
+      dummy.updateMatrix()
+      bandMesh.setMatrixAt(index, dummy.matrix)
+    })
+    bandMesh.instanceMatrix.needsUpdate = true
+    bandMesh.castShadow = false
+    bandMesh.receiveShadow = true
+    scene.add(bandMesh)
+  }
 
-  const windows = new THREE.InstancedMesh(windowGeometry, windowMaterial, windowPlacements.length)
-  windowPlacements.forEach((window, index) => {
-    dummy.position.copy(window.position)
-    dummy.rotation.set(0, window.rotationY, 0)
-    dummy.updateMatrix()
-    windows.setMatrixAt(index, dummy.matrix)
-    windows.setColorAt(index, window.color)
-  })
-  windows.count = windowPlacements.length
-  windows.instanceMatrix.needsUpdate = true
-  if (windows.instanceColor) windows.instanceColor.needsUpdate = true
-  windows.castShadow = false
-  windows.receiveShadow = false
-  scene.add(windows)
+  if (windowPlacements.length > 0) {
+    const windows = new THREE.InstancedMesh(windowGeometry, windowMaterial, windowPlacements.length)
+    windowPlacements.forEach((window, index) => {
+      dummy.position.copy(window.position)
+      dummy.rotation.set(0, window.rotationY, 0)
+      dummy.updateMatrix()
+      windows.setMatrixAt(index, dummy.matrix)
+      windows.setColorAt(index, window.color)
+    })
+    windows.count = windowPlacements.length
+    windows.instanceMatrix.needsUpdate = true
+    if (windows.instanceColor) windows.instanceColor.needsUpdate = true
+    windows.castShadow = false
+    windows.receiveShadow = false
+    scene.add(windows)
+  }
+
+  return boundsList
 }
 
-function addStreetTrees(scene: THREE.Scene, graph: Graph) {
-  const roadSegments = graph.roads.flatMap(road => {
-    const from = toWorldPosition(graph.intersections, road.from)
-    const to = toWorldPosition(graph.intersections, road.to)
-    return from && to ? [{ from, to }] : []
-  })
+function addStreetTrees(
+  scene: THREE.Scene,
+  roadSamples: Array<{ roadId: string; points: THREE.Vector3[] }>,
+  buildings: BuildingBounds[],
+) {
   const treeSpots: Array<{ x: number; z: number }> = []
+  const roadMarginSq = (ROAD_WIDTH * 0.5 + 1.35) ** 2
 
   for (let x = -26; x <= 26; x += 4.5) {
     for (let z = -26; z <= 26; z += 4.5) {
-      const nearRoad = roadSegments.some(({ from, to }) => {
-        const segment = new THREE.Vector2(to.x - from.x, to.z - from.z)
-        const offset = new THREE.Vector2(x - from.x, z - from.z)
-        const t = THREE.MathUtils.clamp(offset.dot(segment) / segment.lengthSq(), 0, 1)
-        const closest = new THREE.Vector2(from.x, from.z).addScaledVector(segment, t)
-        return closest.distanceTo(new THREE.Vector2(x, z)) < ROAD_WIDTH * 0.68 + 0.35
-      })
-      const inBuildingLot = BUILDING_LOTS.some(lot =>
-        Math.abs(x - (lot.x - 50) * WORLD_SCALE) < lot.w * WORLD_SCALE * 0.5 + 0.9
-        && Math.abs(z - (lot.y - 50) * WORLD_SCALE) < lot.d * WORLD_SCALE * 0.5 + 0.9,
+      const nearRoad = roadSamples.some(road =>
+        road.points.some(pt => {
+          const dx = x - pt.x
+          const dz = z - pt.z
+          return dx * dx + dz * dz < roadMarginSq
+        }),
+      )
+      const inBuildingLot = buildings.some(box =>
+        x > box.minX - 0.5 && x < box.maxX + 0.5 && z > box.minZ - 0.5 && z < box.maxZ + 0.5,
       )
       if (!nearRoad && !inBuildingLot) treeSpots.push({ x, z })
     }
@@ -534,6 +629,7 @@ function createRoadVisuals(scene: THREE.Scene, graph: Graph): RoadVisual[] {
     color: 0x222b35,
     roughness: 0.9,
     metalness: 0.08,
+    side: THREE.DoubleSide,
   })
   const edgeMaterial = new THREE.MeshStandardMaterial({ color: 0xa2b4c0, roughness: 0.72, metalness: 0.18 })
 
@@ -551,7 +647,6 @@ function createRoadVisuals(scene: THREE.Scene, graph: Graph): RoadVisual[] {
       createRibbonGeometry(curve, ROAD_WIDTH, segments),
       roadBodyMaterial,
     )
-    body.material.side = THREE.DoubleSide
     body.receiveShadow = true
     group.add(body)
 
@@ -565,13 +660,13 @@ function createRoadVisuals(scene: THREE.Scene, graph: Graph): RoadVisual[] {
     }
 
     const flowLine = new THREE.Mesh(
-      new THREE.TubeGeometry(curve, segments, 0.027, 6, false),
+      new THREE.TubeGeometry(curve, segments, 0.03, 6, false),
       new THREE.MeshStandardMaterial({ color: TRAFFIC_COLORS[road.trafficLevel], emissive: TRAFFIC_COLORS[road.trafficLevel], emissiveIntensity: 0.3 }),
     )
     group.add(flowLine)
 
     const hitArea = new THREE.Mesh(
-      createRibbonGeometry(curve, ROAD_WIDTH * 1.4, segments),
+      createRibbonGeometry(curve, ROAD_WIDTH * 1.35, segments),
       new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, colorWrite: false, side: THREE.DoubleSide }),
     )
     hitArea.position.y = 0.12
@@ -594,6 +689,58 @@ function createRoadVisuals(scene: THREE.Scene, graph: Graph): RoadVisual[] {
   }
 
   return visuals
+}
+
+function createPullOverBayMesh(bay: PullOverBay, emergencyMode: boolean): THREE.Group {
+  const group = new THREE.Group()
+  const accentColor = emergencyMode ? 0xff315f : 0x00e9ff
+
+  const asphalt = new THREE.Mesh(
+    new THREE.BoxGeometry(3.8, 0.035, 1.85),
+    new THREE.MeshStandardMaterial({ color: 0x1c2530, roughness: 0.88, metalness: 0.1 }),
+  )
+  asphalt.position.set(0, ROAD_SURFACE_Y - 0.005, 0)
+  asphalt.receiveShadow = true
+  group.add(asphalt)
+
+  const lineMaterial = new THREE.MeshStandardMaterial({
+    color: accentColor,
+    emissive: accentColor,
+    emissiveIntensity: 1.3,
+    roughness: 0.3,
+  })
+  const outerSide = bay.side
+
+  // Outer bay border and front/rear stop bars
+  const outerLine = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.025, 0.07), lineMaterial)
+  outerLine.position.set(0, ROAD_SURFACE_Y + 0.02, outerSide * 0.82)
+  group.add(outerLine)
+
+  for (const endX of [-1.7, 1.7]) {
+    const endBar = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.025, 1.65), lineMaterial)
+    endBar.position.set(endX, ROAD_SURFACE_Y + 0.02, 0)
+    group.add(endBar)
+  }
+
+  // Glowing curbside stop marker post on outer edge
+  const post = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.05, 0.06, 0.9, 10),
+    new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.7, roughness: 0.3 }),
+  )
+  post.position.set(1.55, 0.45, outerSide * 0.95)
+  post.castShadow = true
+  group.add(post)
+
+  const beaconCap = new THREE.Mesh(
+    new THREE.BoxGeometry(0.28, 0.22, 0.1),
+    lineMaterial,
+  )
+  beaconCap.position.set(1.55, 0.95, outerSide * 0.95)
+  group.add(beaconCap)
+
+  group.position.set(bay.center.x, 0, bay.center.z)
+  group.rotation.y = bay.yaw
+  return group
 }
 
 function createTrafficCar(index: number): THREE.Group {
@@ -653,29 +800,26 @@ function createPhysicsWorld() {
   const world = new CANNON.World({ gravity: new CANNON.Vec3(0, 0, 0) })
   world.broadphase = new CANNON.SAPBroadphase(world)
   const solver = new CANNON.GSSolver()
-  solver.iterations = 12
+  solver.iterations = 8
   world.solver = solver
   world.defaultContactMaterial.friction = 0.04
   world.defaultContactMaterial.restitution = 0
   return world
 }
 
-function createVehicleBody(
+function createKinematicVehicleBody(
   world: CANNON.World,
   position: THREE.Vector3,
   halfExtents: CANNON.Vec3,
   yaw: number,
-  mass: number,
 ) {
   const body = new CANNON.Body({
-    mass,
+    mass: 0,
+    type: CANNON.Body.KINEMATIC,
     position: new CANNON.Vec3(position.x, position.y, position.z),
   })
   body.addShape(new CANNON.Box(halfExtents))
-  body.linearDamping = 0.08
-  body.angularDamping = 1
   body.fixedRotation = true
-  body.updateMassProperties()
   body.quaternion.setFromAxisAngle(PHYSICS_UP, yaw)
   world.addBody(body)
   return body
@@ -689,7 +833,26 @@ function createMainVehicleBody(
   position.y = ROAD_SURFACE_Y + MAIN_CAR_COLLIDER.y
   const tangent = routeCurve.getTangentAt(0)
   const yaw = Math.atan2(-tangent.z, tangent.x)
-  return createVehicleBody(world, position, MAIN_CAR_COLLIDER, yaw, 4)
+  return createKinematicVehicleBody(world, position, MAIN_CAR_COLLIDER, yaw)
+}
+
+function getTrafficPose(
+  curve: THREE.Curve<THREE.Vector3>,
+  phase: number,
+  direction: 1 | -1,
+  laneOffset: number,
+) {
+  const progress = direction === 1 ? phase : 1 - phase
+  const position = curve.getPointAt(THREE.MathUtils.clamp(progress, 0.001, 0.999))
+  const tangent = curve.getTangentAt(THREE.MathUtils.clamp(progress, 0.001, 0.999)).multiplyScalar(direction)
+  tangent.y = 0
+  if (tangent.lengthSq() < 1e-6) tangent.set(1, 0, 0)
+  else tangent.normalize()
+  position.x += -tangent.z * laneOffset
+  position.z += tangent.x * laneOffset
+  position.y = ROAD_SURFACE_Y + TRAFFIC_CAR_COLLIDER.y
+  const yaw = Math.atan2(-tangent.z, tangent.x)
+  return { position, tangent, yaw }
 }
 
 function createTrafficVehicles(graph: Graph, world: CANNON.World): TrafficVehicle[] {
@@ -703,25 +866,29 @@ function createTrafficVehicles(graph: Graph, world: CANNON.World): TrafficVehicl
       if (!from || !to) return []
       const direction: 1 | -1 = index % 2 === 0 ? 1 : -1
       const curve = makeRoadCurve(from, to, road.id)
-      const phase = (index * 0.19 + 0.08) % 1
-      const progress = direction === 1 ? phase : 1 - phase
-      const position = curve.getPointAt(progress)
-      const tangent = curve.getTangentAt(progress).multiplyScalar(direction)
-      const laneOffset = 0.38
-      position.x += -tangent.z * laneOffset
-      position.z += tangent.x * laneOffset
-      position.y = ROAD_SURFACE_Y + TRAFFIC_CAR_COLLIDER.y
-      const yaw = Math.atan2(-tangent.z, tangent.x)
-      const body = createVehicleBody(world, position, TRAFFIC_CAR_COLLIDER, yaw, 1)
+      const curveLength = Math.max(1, curve.getLength())
+      const phase = 0.16 + ((index * 0.23) % 0.68)
+      const laneOffset = LANE_OFFSET
+      const { position, yaw } = getTrafficPose(curve, phase, direction, laneOffset)
+      const body = createKinematicVehicleBody(world, position, TRAFFIC_CAR_COLLIDER, yaw)
+      const object = createTrafficCar(index)
+      object.position.set(position.x, ROAD_SURFACE_Y, position.z)
+      object.rotation.y = yaw
+      const baseSpeed = 0.052 + (index % 3) * 0.011
       return [{
-        object: createTrafficCar(index),
+        object,
         body,
+        roadId: road.id,
         curve,
+        curveLength,
         phase,
-        speed: 0.055 + (index % 3) * 0.012,
+        baseSpeed,
+        currentSpeed: baseSpeed,
         direction,
         laneOffset,
+        currentLaneOffset: laneOffset,
         yaw,
+        waitingToRespawn: false,
       }]
     })
 }
@@ -743,12 +910,212 @@ function styleRoadVisual(visual: RoadVisual, color: number, intensity: number) {
   material.needsUpdate = true
 }
 
-function makeRouteCurve(intersections: ReadonlyMap<string, Intersection>, path: string[]) {
-  const points = path
-    .map(nodeId => toWorldPosition(intersections, nodeId))
-    .filter((point): point is THREE.Vector3 => point !== null)
+function findRoadBetween(graph: Graph, edges: Road[], index: number, fromId: string, toId: string): Road | null {
+  const edge = edges[index]
+  if (edge && ((edge.from === fromId && edge.to === toId) || (edge.from === toId && edge.to === fromId))) {
+    return edge
+  }
+  return graph.roads.find(
+    road => (road.from === fromId && road.to === toId) || (road.from === toId && road.to === fromId),
+  ) ?? null
+}
+
+function makeAlternativeCurve(graph: Graph, altPath: string[], altEdges: Road[]): THREE.CatmullRomCurve3 | null {
+  if (altPath.length < 2) return null
+  const points: THREE.Vector3[] = []
+  for (let i = 0; i < altPath.length - 1; i++) {
+    const fromId = altPath[i]
+    const toId = altPath[i + 1]
+    const road = findRoadBetween(graph, altEdges, i, fromId, toId)
+    const pFrom = toWorldPosition(graph.intersections, road ? road.from : fromId)
+    const pTo = toWorldPosition(graph.intersections, road ? road.to : toId)
+    if (!pFrom || !pTo) continue
+    if (!road) {
+      points.push(pFrom, pTo)
+      continue
+    }
+    const curve = makeRoadCurve(pFrom, pTo, road.id)
+    const isForward = road.from === fromId
+    const steps = 6
+    for (let s = i === 0 ? 0 : 1; s <= steps; s++) {
+      const t = s / steps
+      const u = isForward ? t : 1 - t
+      const pt = curve.getPointAt(u)
+      pt.y = 0.08
+      points.push(pt)
+    }
+  }
   if (points.length < 2) return null
   return new THREE.CatmullRomCurve3(points, false, 'centripetal')
+}
+
+function buildRouteData(
+  graph: Graph,
+  path: string[],
+  edges: Road[],
+  buildings: BuildingBounds[],
+  roadSamples: Array<{ roadId: string; points: THREE.Vector3[] }>,
+): RouteData | null {
+  if (path.length < 2) return null
+
+  interface RouteSegment {
+    road: Road
+    curve: THREE.QuadraticBezierCurve3
+    isForward: boolean
+    length: number
+  }
+
+  const segments: RouteSegment[] = []
+  for (let i = 0; i < path.length - 1; i++) {
+    const fromId = path[i]
+    const toId = path[i + 1]
+    const road = findRoadBetween(graph, edges, i, fromId, toId)
+    if (!road) continue
+    const pFrom = toWorldPosition(graph.intersections, road.from)
+    const pTo = toWorldPosition(graph.intersections, road.to)
+    if (!pFrom || !pTo) continue
+    const curve = makeRoadCurve(pFrom, pTo, road.id)
+    segments.push({
+      road,
+      curve,
+      isForward: road.from === fromId,
+      length: Math.max(1, curve.getLength()),
+    })
+  }
+
+  if (segments.length === 0) return null
+
+  const sampleSeg = (seg: RouteSegment, s: number) => {
+    const clamped = THREE.MathUtils.clamp(s, 0.001, 0.999)
+    const u = seg.isForward ? clamped : 1 - clamped
+    const point = seg.curve.getPointAt(u)
+    const tangent = seg.curve.getTangentAt(u).multiplyScalar(seg.isForward ? 1 : -1)
+    tangent.y = 0
+    if (tangent.lengthSq() < 1e-6) tangent.set(1, 0, 0)
+    else tangent.normalize()
+    const right = new THREE.Vector3(-tangent.z, 0, tangent.x)
+    return { point, tangent, right }
+  }
+
+  // Choose a dedicated off-road curbside pull-over bay near the destination
+  const lastSeg = segments[segments.length - 1]
+  const bayBackDist = Math.min(2.4, lastSeg.length * 0.34)
+  const baseBayS = THREE.MathUtils.clamp(1 - bayBackDist / lastSeg.length, 0.54, 0.86)
+  const candidates: Array<{ s: number; side: 1 | -1; offset: number }> = [
+    { s: baseBayS, side: 1, offset: PULL_OVER_LATERAL },
+    { s: Math.max(0.42, baseBayS - 0.14), side: 1, offset: PULL_OVER_LATERAL },
+    { s: Math.min(0.88, baseBayS + 0.07), side: 1, offset: PULL_OVER_LATERAL },
+    { s: baseBayS, side: -1, offset: PULL_OVER_LATERAL },
+    { s: Math.max(0.42, baseBayS - 0.14), side: -1, offset: PULL_OVER_LATERAL },
+    { s: baseBayS, side: 1, offset: ROAD_WIDTH / 2 + 0.78 },
+  ]
+
+  const isBayClear = (center: THREE.Vector3, ignoreRoadId: string): boolean => {
+    for (const box of buildings) {
+      if (
+        center.x > box.minX - 0.55
+        && center.x < box.maxX + 0.55
+        && center.z > box.minZ - 0.55
+        && center.z < box.maxZ + 0.55
+      ) {
+        return false
+      }
+    }
+    const minOtherRoadDistSq = (ROAD_WIDTH / 2 + 0.75) ** 2
+    for (const road of roadSamples) {
+      if (road.roadId === ignoreRoadId) continue
+      for (const pt of road.points) {
+        const dx = center.x - pt.x
+        const dz = center.z - pt.z
+        if (dx * dx + dz * dz < minOtherRoadDistSq) return false
+      }
+    }
+    return true
+  }
+
+  let chosenCandidate = candidates[candidates.length - 1]
+  let chosenSample = sampleSeg(lastSeg, chosenCandidate.s)
+  let chosenCenter = chosenSample.point.clone().addScaledVector(chosenSample.right, chosenCandidate.side * chosenCandidate.offset)
+
+  for (const candidate of candidates) {
+    const sample = sampleSeg(lastSeg, candidate.s)
+    const center = sample.point.clone().addScaledVector(sample.right, candidate.side * candidate.offset)
+    if (isBayClear(center, lastSeg.road.id)) {
+      chosenCandidate = candidate
+      chosenSample = sample
+      chosenCenter = center
+      break
+    }
+  }
+
+  chosenCenter.y = ROAD_SURFACE_Y
+  const pullOverBay: PullOverBay = {
+    center: chosenCenter,
+    tangent: chosenSample.tangent.clone(),
+    right: chosenSample.right.clone(),
+    yaw: Math.atan2(-chosenSample.tangent.z, chosenSample.tangent.x),
+    side: chosenCandidate.side,
+    lateralOffset: chosenCandidate.offset,
+  }
+
+  // Build lane-aligned waypoints along all segments, transitioning into the pull-over bay at the end
+  const rawPoints: THREE.Vector3[] = []
+  const pushPoint = (pt: THREE.Vector3) => {
+    const clean = new THREE.Vector3(pt.x, ROAD_SURFACE_Y, pt.z)
+    if (rawPoints.length === 0 || rawPoints[rawPoints.length - 1].distanceTo(clean) > 0.18) {
+      rawPoints.push(clean)
+    }
+  }
+
+  for (let i = 0; i < segments.length - 1; i++) {
+    const seg = segments[i]
+    const startS = i === 0 ? 0.04 : 0.1
+    const endS = 0.9
+    const steps = 6
+    for (let k = 0; k <= steps; k++) {
+      const s = THREE.MathUtils.lerp(startS, endS, k / steps)
+      const { point, right } = sampleSeg(seg, s)
+      pushPoint(point.addScaledVector(right, LANE_OFFSET))
+    }
+  }
+
+  // Final segment: drive in right lane until pull-over start, then smoothly S-curve into bay
+  const lastStartS = segments.length === 1 ? 0.04 : 0.1
+  const pullSpanS = Math.min(0.45, 4.0 / lastSeg.length)
+  const sPullStart = Math.max(lastStartS + 0.04, chosenCandidate.s - pullSpanS)
+  const straightenSpanS = Math.min(0.08, 0.55 / lastSeg.length)
+  const sBayEntry = Math.max(sPullStart + 0.04, chosenCandidate.s - straightenSpanS)
+
+  if (sPullStart > lastStartS + 0.03) {
+    const laneSteps = 4
+    for (let k = 0; k <= laneSteps; k++) {
+      const s = THREE.MathUtils.lerp(lastStartS, sPullStart, k / laneSteps)
+      const { point, right } = sampleSeg(lastSeg, s)
+      pushPoint(point.addScaledVector(right, LANE_OFFSET))
+    }
+  }
+
+  const pullSteps = 6
+  const targetSignedOffset = chosenCandidate.side * chosenCandidate.offset
+  for (let k = 1; k <= pullSteps; k++) {
+    const alpha = k / pullSteps
+    const smooth = alpha * alpha * (3 - 2 * alpha)
+    const s = THREE.MathUtils.lerp(sPullStart, sBayEntry, alpha)
+    const { point, right } = sampleSeg(lastSeg, s)
+    const lateral = THREE.MathUtils.lerp(LANE_OFFSET, targetSignedOffset, smooth)
+    pushPoint(point.addScaledVector(right, lateral))
+  }
+
+  // Final straightening point centered inside the pull-over bay
+  pushPoint(pullOverBay.center)
+
+  if (rawPoints.length < 2) return null
+  const curve = new THREE.CatmullRomCurve3(rawPoints, false, 'centripetal')
+  return {
+    curve,
+    totalLength: Math.max(1, curve.getLength()),
+    pullOverBay,
+  }
 }
 
 function makeRoadCurve(from: THREE.Vector3, to: THREE.Vector3, roadId: string) {
@@ -816,6 +1183,162 @@ function offsetRoadCurve(
   return new THREE.CatmullRomCurve3(points, false, 'centripetal')
 }
 
+function intersectSegmentAABB(
+  start: THREE.Vector3,
+  end: THREE.Vector3,
+  box: BuildingBounds,
+): number | null {
+  const dx = end.x - start.x
+  const dy = end.y - start.y
+  const dz = end.z - start.z
+
+  let tMin = 0
+  let tMax = 1
+
+  const checkAxis = (p: number, d: number, minB: number, maxB: number): boolean => {
+    if (Math.abs(d) < 1e-6) {
+      return p >= minB && p <= maxB
+    }
+    let t1 = (minB - p) / d
+    let t2 = (maxB - p) / d
+    if (t1 > t2) {
+      const temp = t1
+      t1 = t2
+      t2 = temp
+    }
+    tMin = Math.max(tMin, t1)
+    tMax = Math.min(tMax, t2)
+    return tMin <= tMax
+  }
+
+  if (!checkAxis(start.x, dx, box.minX, box.maxX)) return null
+  if (!checkAxis(start.y, dy, 0, box.maxY)) return null
+  if (!checkAxis(start.z, dz, box.minZ, box.maxZ)) return null
+
+  return tMin
+}
+
+function findContainingBuilding(point: THREE.Vector3, buildings: BuildingBounds[]): BuildingBounds | null {
+  for (const box of buildings) {
+    if (
+      point.x >= box.minX
+      && point.x <= box.maxX
+      && point.z >= box.minZ
+      && point.z <= box.maxZ
+      && point.y <= box.maxY
+    ) {
+      return box
+    }
+  }
+  return null
+}
+
+function findFirstSegmentBuildingHit(
+  start: THREE.Vector3,
+  end: THREE.Vector3,
+  buildings: BuildingBounds[],
+): { t: number; box: BuildingBounds } | null {
+  let bestT = Infinity
+  let bestBox: BuildingBounds | null = null
+  for (const box of buildings) {
+    const t = intersectSegmentAABB(start, end, box)
+    if (t !== null && t < bestT) {
+      bestT = t
+      bestBox = box
+    }
+  }
+  return bestBox ? { t: bestT, box: bestBox } : null
+}
+
+function resolveDroneCameraPosition(
+  anchor: THREE.Vector3,
+  desired: THREE.Vector3,
+  buildings: BuildingBounds[],
+  out: THREE.Vector3,
+  scratch: THREE.Vector3,
+): THREE.Vector3 {
+  out.copy(desired)
+  out.y = Math.max(out.y, 1.8)
+
+  const initialHit = findFirstSegmentBuildingHit(anchor, out, buildings)
+  const insideBox = findContainingBuilding(out, buildings)
+  if (!initialHit && !insideBox) return out
+
+  // Prefer pulling closer along the unobstructed street corridor with slight elevation
+  if (initialHit && initialHit.t > 0.42) {
+    const safeT = Math.max(0.38, initialHit.t - 0.08)
+    scratch.lerpVectors(anchor, desired, safeT)
+    scratch.y = Math.max(desired.y + (1 - safeT) * 2.4, 2.2)
+    if (!findContainingBuilding(scratch, buildings) && !findFirstSegmentBuildingHit(anchor, scratch, buildings)) {
+      out.copy(scratch)
+      return out
+    }
+  }
+
+  // Otherwise climb smoothly above the obstructing building(s) like a drone
+  let climbY = Math.max(
+    desired.y,
+    (insideBox?.maxY ?? 0) + 1.2,
+    (initialHit?.box.maxY ?? 0) + 1.2,
+  )
+  scratch.lerpVectors(anchor, desired, 0.78)
+  scratch.y = climbY
+
+  for (let pass = 0; pass < 4; pass++) {
+    const hit = findFirstSegmentBuildingHit(anchor, scratch, buildings)
+    const inBox = findContainingBuilding(scratch, buildings)
+    if (!hit && !inBox) break
+    climbY = Math.max(climbY, (hit?.box.maxY ?? 0) + 1.2, (inBox?.maxY ?? 0) + 1.2)
+    scratch.y = climbY
+  }
+
+  out.copy(scratch)
+  return out
+}
+
+function enforceCameraOutsideBuildings(
+  anchor: THREE.Vector3,
+  cameraPos: THREE.Vector3,
+  buildings: BuildingBounds[],
+): void {
+  cameraPos.y = Math.max(cameraPos.y, 1.6)
+
+  for (let pass = 0; pass < 4; pass++) {
+    const inside = findContainingBuilding(cameraPos, buildings)
+    if (inside) {
+      const distLeft = cameraPos.x - inside.minX
+      const distRight = inside.maxX - cameraPos.x
+      const distFront = cameraPos.z - inside.minZ
+      const distBack = inside.maxZ - cameraPos.z
+      const distTop = inside.maxY - cameraPos.y + 0.35
+
+      const minHoriz = Math.min(distLeft, distRight, distFront, distBack)
+      if (distTop <= minHoriz * 1.35 || cameraPos.y > inside.maxY * 0.6) {
+        cameraPos.y = inside.maxY + 0.35
+      } else if (minHoriz === distLeft) {
+        cameraPos.x = inside.minX - 0.1
+      } else if (minHoriz === distRight) {
+        cameraPos.x = inside.maxX + 0.1
+      } else if (minHoriz === distFront) {
+        cameraPos.z = inside.minZ - 0.1
+      } else {
+        cameraPos.z = inside.maxZ + 0.1
+      }
+      continue
+    }
+
+    const hit = findFirstSegmentBuildingHit(anchor, cameraPos, buildings)
+    if (!hit) break
+    if (hit.t > 0.45) {
+      const safeT = Math.max(0.4, hit.t - 0.06)
+      cameraPos.lerpVectors(anchor, cameraPos, safeT)
+      cameraPos.y = Math.max(cameraPos.y, 2.0)
+    } else {
+      cameraPos.y = Math.max(cameraPos.y, hit.box.maxY + 0.6)
+    }
+  }
+}
+
 export function CityMap({
   graph,
   path,
@@ -837,24 +1360,29 @@ export function CityMap({
   const mainVehicleBodyRef = useRef<CANNON.Body | null>(null)
   const carRef = useRef<THREE.Group | null>(null)
   const bodyMaterialRef = useRef<THREE.MeshPhysicalMaterial | null>(null)
+  const tailLightMaterialRef = useRef<THREE.MeshStandardMaterial | null>(null)
   const beaconRef = useRef<THREE.Mesh | null>(null)
   const wheelGroupsRef = useRef<THREE.Group[]>([])
   const frontWheelGroupsRef = useRef<THREE.Group[]>([])
   const motionBlurGroupsRef = useRef<THREE.Group[]>([])
   const roadVisualsRef = useRef<RoadVisual[]>([])
   const trafficVehiclesRef = useRef<TrafficVehicle[]>([])
+  const buildingBoundsRef = useRef<BuildingBounds[]>([])
+  const roadSamplesRef = useRef<Array<{ roadId: string; points: THREE.Vector3[] }>>([])
+  const routeDataRef = useRef<RouteData | null>(null)
+  const routeKeyRef = useRef<string>('')
   const routeMeshRef = useRef<THREE.Mesh | null>(null)
   const altRouteMeshRef = useRef<THREE.Mesh | null>(null)
+  const pullOverBayMeshRef = useRef<THREE.Group | null>(null)
   const progressRef = useRef(0)
-  const previousProgressRef = useRef(0)
+  const mainSpeedFactorRef = useRef(1)
   const previousVehiclePositionRef = useRef(new THREE.Vector3())
+  const emergencyModeRef = useRef(emergencyMode)
   const raycasterRef = useRef(new THREE.Raycaster())
   const pointerRef = useRef(new THREE.Vector2())
   const callbackRef = useRef({ onRoadClick, onSVGClick })
   const intersections = graph.intersections
   const roadsRef = useRef(graph.roads)
-  const routeCurve = useMemo(() => makeRouteCurve(intersections, path), [intersections, path])
-  const alternativeCurve = useMemo(() => makeRouteCurve(intersections, altPath), [intersections, altPath])
 
   useEffect(() => {
     callbackRef.current = { onRoadClick, onSVGClick }
@@ -864,6 +1392,11 @@ export function CityMap({
     roadsRef.current = graph.roads
   }, [graph.roads])
 
+  useEffect(() => {
+    emergencyModeRef.current = emergencyMode
+  }, [emergencyMode])
+
+  // Effect 1: Build core 3D city scene, buildings, trees, and main car
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
@@ -918,13 +1451,27 @@ export function CityMap({
     gridMaterial.opacity = 0.24
     scene.add(grid)
 
+    const junctionPadMaterial = new THREE.MeshStandardMaterial({
+      color: 0x222b35,
+      roughness: 0.9,
+      metalness: 0.08,
+    })
+
     for (const node of intersections.values()) {
       const position = toWorldPosition(intersections, node.id)
       if (!position) continue
+
+      // Seamless asphalt intersection disc
+      const pad = new THREE.Mesh(new THREE.CircleGeometry(ROAD_WIDTH * 0.62, 24), junctionPadMaterial)
+      pad.rotation.x = -Math.PI / 2
+      pad.position.set(position.x, ROAD_SURFACE_Y + 0.003, position.z)
+      pad.receiveShadow = true
+      scene.add(pad)
+
       const isEmergencyNode = Boolean(node.isEmergency)
       const nodeColor = isEmergencyNode ? 0xff315f : 0x2d8194
       const marker = new THREE.Mesh(
-        new THREE.SphereGeometry(isEmergencyNode ? 0.45 : 0.32, 18, 14),
+        new THREE.SphereGeometry(isEmergencyNode ? 0.36 : 0.24, 18, 14),
         new THREE.MeshStandardMaterial({
           color: nodeColor,
           emissive: nodeColor,
@@ -933,22 +1480,26 @@ export function CityMap({
           metalness: 0.38,
         }),
       )
-      marker.position.set(position.x, 0.42, position.z)
+      marker.position.set(position.x, 0.28, position.z)
       marker.castShadow = true
       scene.add(marker)
 
       const ring = new THREE.Mesh(
-        new THREE.TorusGeometry(isEmergencyNode ? 0.78 : 0.58, 0.035, 8, 36),
+        new THREE.TorusGeometry(isEmergencyNode ? 0.72 : 0.54, 0.032, 8, 36),
         new THREE.MeshStandardMaterial({ color: nodeColor, emissive: nodeColor, emissiveIntensity: 0.45 }),
       )
       ring.rotation.x = Math.PI / 2
-      ring.position.set(position.x, 0.09, position.z)
+      ring.position.set(position.x, 0.085, position.z)
       scene.add(ring)
     }
 
-    addCityBuildings(scene)
-    addStreetTrees(scene, { intersections, roads: roadsRef.current })
-    const { car, bodyMaterial, beacon, wheelGroups, frontWheelGroups, motionBlurGroups } = createCar()
+    const roadSamples = sampleRoadCurves(intersections, roadsRef.current)
+    roadSamplesRef.current = roadSamples
+    const buildingBounds = addCityBuildings(scene, roadSamples)
+    buildingBoundsRef.current = buildingBounds
+    addStreetTrees(scene, roadSamples, buildingBounds)
+
+    const { car, bodyMaterial, tailLightMaterial, beacon, wheelGroups, frontWheelGroups, motionBlurGroups } = createCar()
     car.scale.setScalar(MAIN_CAR_SCALE)
     car.visible = false
     car.castShadow = true
@@ -968,10 +1519,12 @@ export function CityMap({
     physicsWorldRef.current = physicsWorld
     carRef.current = car
     bodyMaterialRef.current = bodyMaterial
+    tailLightMaterialRef.current = tailLightMaterial
     beaconRef.current = beacon
     wheelGroupsRef.current = wheelGroups
     frontWheelGroupsRef.current = frontWheelGroups
     motionBlurGroupsRef.current = motionBlurGroups
+    routeKeyRef.current = ''
 
     const resize = () => {
       const rect = canvas.getBoundingClientRect()
@@ -989,12 +1542,7 @@ export function CityMap({
       window.removeEventListener('resize', resize)
       composer.dispose()
       renderer.dispose()
-      scene.traverse(object => {
-        if (!(object instanceof THREE.Mesh)) return
-        object.geometry.dispose()
-        const materials = Array.isArray(object.material) ? object.material : [object.material]
-        for (const material of materials) material.dispose()
-      })
+      disposeObjectResources(scene)
       sceneRef.current = null
       cameraRef.current = null
       rendererRef.current = null
@@ -1003,209 +1551,32 @@ export function CityMap({
       physicsWorldRef.current = null
       mainVehicleBodyRef.current = null
       carRef.current = null
+      routeMeshRef.current = null
+      altRouteMeshRef.current = null
+      pullOverBayMeshRef.current = null
+      routeDataRef.current = null
+      routeKeyRef.current = ''
       roadVisualsRef.current = []
       trafficVehiclesRef.current = []
+      buildingBoundsRef.current = []
+      roadSamplesRef.current = []
     }
   }, [intersections])
 
-  useEffect(() => {
-    const world = physicsWorldRef.current
-    if (!world || !routeCurve) return
-
-    const body = createMainVehicleBody(world, routeCurve)
-    mainVehicleBodyRef.current = body
-    previousVehiclePositionRef.current.set(body.position.x, body.position.y, body.position.z)
-
-    return () => {
-      world.removeBody(body)
-      if (mainVehicleBodyRef.current === body) mainVehicleBodyRef.current = null
-    }
-  }, [routeCurve])
-
-  useEffect(() => {
-    let frameId = 0
-    let lastTime = 0
-    const cameraTarget = new THREE.Vector3()
-    const desiredPosition = new THREE.Vector3()
-    const desiredLookAt = new THREE.Vector3()
-    const direction = new THREE.Vector3()
-    const side = new THREE.Vector3()
-    const nextDirection = new THREE.Vector3()
-    const cameraDirection = new THREE.Vector3(1, 0, 0)
-    const cameraHeight = new THREE.Vector3(0, 3.8, 0)
-    const lookHeight = new THREE.Vector3(0, 0.9, 0)
-    const vehiclePosition = new THREE.Vector3()
-    let physicsAccumulator = 0
-    let hasCameraDirection = false
-
-    const animate = (time: number) => {
-      const delta = lastTime ? Math.min((time - lastTime) / 1000, 0.05) : 0
-      lastTime = time
-      const carObject = carRef.current
-      const activeCamera = cameraRef.current
-      const activeBlurPass = blurPassRef.current
-      const activeComposer = composerRef.current
-      const physicsWorld = physicsWorldRef.current
-
-      if (routeCurve && carObject && activeCamera && activeComposer) {
-        const routeDuration = Math.max(14, routeCurve.getLength() * 0.58) / VEHICLE_SPEED_MULTIPLIER
-        if (progressRef.current < 1) {
-          progressRef.current = Math.min(1, progressRef.current + delta / routeDuration)
-        }
-
-        const progress = progressRef.current
-        const position = routeCurve.getPointAt(progress)
-        const tangent = routeCurve.getTangentAt(progress).normalize()
-        direction.set(tangent.x, 0, tangent.z).normalize()
-        if (direction.lengthSq() < 0.001) direction.set(1, 0, 0)
-
-        carObject.visible = true
-        const desiredYaw = Math.atan2(-direction.z, direction.x)
-        const mainBody = mainVehicleBodyRef.current
-        if (mainBody) {
-          const speed = progress < 1 ? routeCurve.getLength() / routeDuration : 0
-          const correctionX = THREE.MathUtils.clamp((position.x - mainBody.position.x) * 1.5, -1.2, 1.2)
-          const correctionZ = THREE.MathUtils.clamp((position.z - mainBody.position.z) * 1.5, -1.2, 1.2)
-          const response = 1 - Math.exp(-delta * 3.2)
-          mainBody.velocity.x += (direction.x * speed + correctionX - mainBody.velocity.x) * response
-          mainBody.velocity.y = 0
-          mainBody.velocity.z += (direction.z * speed + correctionZ - mainBody.velocity.z) * response
-          mainBody.quaternion.setFromAxisAngle(PHYSICS_UP, desiredYaw)
-          mainBody.aabbNeedsUpdate = true
-        } else {
-          carObject.position.set(position.x, ROAD_SURFACE_Y, position.z)
-          carObject.rotation.y = desiredYaw
-        }
-        const nextTangent = routeCurve.getTangentAt(Math.min(1, progress + 0.04))
-        nextDirection.set(nextTangent.x, 0, nextTangent.z).normalize()
-        const nextYaw = Math.atan2(-nextDirection.z, nextDirection.x)
-        const steeringDelta = Math.atan2(
-          Math.sin(nextYaw - desiredYaw),
-          Math.cos(nextYaw - desiredYaw),
-        )
-        const steeringAngle = THREE.MathUtils.clamp(steeringDelta * 1.8, -0.5, 0.5)
-        for (const wheel of frontWheelGroupsRef.current) wheel.rotation.y = steeringAngle
-
-        if (!hasCameraDirection) {
-          cameraDirection.copy(direction)
-          hasCameraDirection = true
-        } else {
-          cameraDirection.lerp(direction, 1 - Math.exp(-delta * 1.7)).normalize()
-        }
-
-        const distanceTravelled = mainBody
-          ? Math.hypot(
-            mainBody.position.x - previousVehiclePositionRef.current.x,
-            mainBody.position.z - previousVehiclePositionRef.current.z,
-          )
-          : (progress - previousProgressRef.current) * routeCurve.getLength()
-        previousProgressRef.current = progress
-        if (mainBody) {
-          previousVehiclePositionRef.current.set(mainBody.position.x, mainBody.position.y, mainBody.position.z)
-        }
-        const wheelRotation = distanceTravelled / 0.36
-        for (const wheel of wheelGroupsRef.current) wheel.rotation.z += wheelRotation
-        const isMoving = distanceTravelled > 0.0005 && progress < 1
-        for (const motionBlurGroup of motionBlurGroupsRef.current) {
-          motionBlurGroup.visible = isMoving
-        }
-
-        if (mainBody) {
-          carObject.position.set(
-            mainBody.position.x,
-            mainBody.position.y - MAIN_CAR_COLLIDER.y,
-            mainBody.position.z,
-          )
-          carObject.rotation.y = desiredYaw
-        }
-        vehiclePosition.set(carObject.position.x, carObject.position.y, carObject.position.z)
-        side.set(-cameraDirection.z, 0, cameraDirection.x)
-        desiredPosition
-          .copy(vehiclePosition)
-          .addScaledVector(cameraDirection, -9)
-          .addScaledVector(side, 0.8)
-          .add(cameraHeight)
-        desiredLookAt.copy(vehiclePosition).addScaledVector(cameraDirection, 9.5).add(lookHeight)
-        const cameraEase = 1 - Math.exp(-delta * 2.1)
-        activeCamera.position.lerp(desiredPosition, cameraEase)
-        cameraTarget.lerp(desiredLookAt, cameraEase)
-        activeCamera.lookAt(cameraTarget)
-
-        if (activeBlurPass) {
-          activeBlurPass.uniforms['uStrength'].value = isMoving ? 0.0025 : 0
-        }
-      } else if (activeCamera && activeComposer) {
-        if (carRef.current) carRef.current.visible = false
-        for (const motionBlurGroup of motionBlurGroupsRef.current) {
-          motionBlurGroup.visible = false
-        }
-        desiredPosition.set(0, 22, 34)
-        desiredLookAt.set(0, 0, 0)
-        const cameraEase = 1 - Math.exp(-delta * 2.2)
-        activeCamera.position.lerp(desiredPosition, cameraEase)
-        cameraTarget.lerp(desiredLookAt, cameraEase)
-        activeCamera.lookAt(cameraTarget)
-        if (activeBlurPass) activeBlurPass.uniforms['uStrength'].value = 0
-      }
-
-      for (const vehicle of trafficVehiclesRef.current) {
-        vehicle.phase = (vehicle.phase + delta * vehicle.speed) % 1
-        const progress = vehicle.direction === 1 ? vehicle.phase : 1 - vehicle.phase
-        const position = vehicle.curve.getPointAt(progress)
-        const tangent = vehicle.curve.getTangentAt(progress).multiplyScalar(vehicle.direction)
-        position.x += -tangent.z * vehicle.laneOffset
-        position.z += tangent.x * vehicle.laneOffset
-        const speed = vehicle.curve.getLength() * vehicle.speed
-        const correctionX = THREE.MathUtils.clamp((position.x - vehicle.body.position.x) * 1.5, -0.8, 0.8)
-        const correctionZ = THREE.MathUtils.clamp((position.z - vehicle.body.position.z) * 1.5, -0.8, 0.8)
-        const response = 1 - Math.exp(-delta * 3.5)
-        vehicle.body.velocity.x += (tangent.x * speed + correctionX - vehicle.body.velocity.x) * response
-        vehicle.body.velocity.y = 0
-        vehicle.body.velocity.z += (tangent.z * speed + correctionZ - vehicle.body.velocity.z) * response
-        vehicle.yaw = Math.atan2(-tangent.z, tangent.x)
-        vehicle.body.quaternion.setFromAxisAngle(PHYSICS_UP, vehicle.yaw)
-        vehicle.body.aabbNeedsUpdate = true
-      }
-
-      physicsAccumulator += delta
-      if (physicsWorld && physicsAccumulator > 0) {
-        physicsWorld.step(PHYSICS_STEP, physicsAccumulator, 4)
-        physicsAccumulator = 0
-      }
-
-      for (const vehicle of trafficVehiclesRef.current) {
-        vehicle.object.position.set(
-          vehicle.body.position.x,
-          vehicle.body.position.y - TRAFFIC_CAR_COLLIDER.y,
-          vehicle.body.position.z,
-        )
-        vehicle.object.rotation.y = vehicle.yaw
-      }
-
-      activeComposer?.render(delta)
-      frameId = window.requestAnimationFrame(animate)
-    }
-
-    frameId = window.requestAnimationFrame(animate)
-    return () => window.cancelAnimationFrame(frameId)
-  }, [routeCurve])
-
+  // Effect 2: Build road visuals when graph changes
   useEffect(() => {
     const scene = sceneRef.current
     if (!scene) return
 
     for (const visual of roadVisualsRef.current) {
       scene.remove(visual.group)
-      visual.group.traverse(object => {
-        if (!(object instanceof THREE.Mesh)) return
-        object.geometry.dispose()
-        const materials = Array.isArray(object.material) ? object.material : [object.material]
-        for (const material of materials) material.dispose()
-      })
+      disposeObjectResources(visual.group)
     }
     roadVisualsRef.current = createRoadVisuals(scene, graph)
+    roadSamplesRef.current = sampleRoadCurves(graph.intersections, graph.roads)
   }, [graph])
 
+  // Effect 3: Build traffic vehicles when graph changes
   useEffect(() => {
     const scene = sceneRef.current
     const world = physicsWorldRef.current
@@ -1229,6 +1600,110 @@ export function CityMap({
     }
   }, [graph])
 
+  // Effect 4: Build lane-aligned route curve, curbside destination pull-over bay, and main vehicle physics body
+  useEffect(() => {
+    const scene = sceneRef.current
+    const world = physicsWorldRef.current
+    if (!scene || !world) return
+
+    const nextRouteKey = path.join('|')
+    const routeChanged = nextRouteKey !== routeKeyRef.current
+
+    if (routeMeshRef.current) {
+      scene.remove(routeMeshRef.current)
+      disposeObjectResources(routeMeshRef.current)
+      routeMeshRef.current = null
+    }
+    if (altRouteMeshRef.current) {
+      scene.remove(altRouteMeshRef.current)
+      disposeObjectResources(altRouteMeshRef.current)
+      altRouteMeshRef.current = null
+    }
+    if (pullOverBayMeshRef.current) {
+      scene.remove(pullOverBayMeshRef.current)
+      disposeObjectResources(pullOverBayMeshRef.current)
+      pullOverBayMeshRef.current = null
+    }
+
+    const routeData = buildRouteData(graph, path, edges, buildingBoundsRef.current, roadSamplesRef.current)
+    routeDataRef.current = routeData
+
+    if (routeChanged) {
+      routeKeyRef.current = nextRouteKey
+      progressRef.current = 0
+      mainSpeedFactorRef.current = 1
+      if (mainVehicleBodyRef.current) {
+        world.removeBody(mainVehicleBodyRef.current)
+        mainVehicleBodyRef.current = null
+      }
+    }
+
+    if (routeData) {
+      if (!mainVehicleBodyRef.current) {
+        const body = createMainVehicleBody(world, routeData.curve)
+        mainVehicleBodyRef.current = body
+        previousVehiclePositionRef.current.set(body.position.x, body.position.y, body.position.z)
+
+        // Ensure no traffic car spawns right on top of the main car at route start
+        const startPos = routeData.curve.getPointAt(0)
+        for (const vehicle of trafficVehiclesRef.current) {
+          const dx = vehicle.body.position.x - startPos.x
+          const dz = vehicle.body.position.z - startPos.z
+          if (dx * dx + dz * dz < 16) {
+            vehicle.phase = 0.14 + ((vehicle.phase + 0.45) % 0.72)
+            const pose = getTrafficPose(vehicle.curve, vehicle.phase, vehicle.direction, vehicle.laneOffset)
+            vehicle.body.position.set(pose.position.x, pose.position.y, pose.position.z)
+            vehicle.body.quaternion.setFromAxisAngle(PHYSICS_UP, pose.yaw)
+            vehicle.object.position.set(pose.position.x, ROAD_SURFACE_Y, pose.position.z)
+            vehicle.object.rotation.y = pose.yaw
+            vehicle.yaw = pose.yaw
+          }
+        }
+      }
+
+      const routeColor = emergencyModeRef.current ? 0xff315f : 0x00e9ff
+      const routeEmissive = emergencyModeRef.current ? 0xff174e : 0x00d7f0
+      const route = new THREE.Mesh(
+        new THREE.TubeGeometry(routeData.curve, Math.max(64, path.length * 32), 0.085, 8, false),
+        new THREE.MeshStandardMaterial({
+          color: routeColor,
+          emissive: routeEmissive,
+          emissiveIntensity: 1.75,
+          roughness: 0.24,
+          metalness: 0.1,
+        }),
+      )
+      route.position.y = 0.12
+      routeMeshRef.current = route
+      scene.add(route)
+
+      const bayMesh = createPullOverBayMesh(routeData.pullOverBay, emergencyModeRef.current)
+      pullOverBayMeshRef.current = bayMesh
+      scene.add(bayMesh)
+    } else if (mainVehicleBodyRef.current) {
+      world.removeBody(mainVehicleBodyRef.current)
+      mainVehicleBodyRef.current = null
+    }
+
+    const alternative = makeAlternativeCurve(graph, altPath, altEdges)
+    if (alternative) {
+      const altMesh = new THREE.Mesh(
+        new THREE.TubeGeometry(alternative, Math.max(40, altPath.length * 22), 0.05, 6, false),
+        new THREE.MeshStandardMaterial({
+          color: 0x4caeff,
+          emissive: 0x2588ff,
+          emissiveIntensity: 0.65,
+          transparent: true,
+          opacity: 0.58,
+        }),
+      )
+      altMesh.position.y = 0.14
+      altRouteMeshRef.current = altMesh
+      scene.add(altMesh)
+    }
+  }, [graph, path, edges, altPath, altEdges])
+
+  // Effect 5: Update road, route, bay, and car colors on mode/selection changes
   useEffect(() => {
     const scene = sceneRef.current
     if (!scene) return
@@ -1269,74 +1744,388 @@ export function CityMap({
       }
       if (beaconRef.current) beaconRef.current.visible = emergencyMode
     }
+
+    const routeMaterial = routeMeshRef.current?.material
+    if (routeMaterial instanceof THREE.MeshStandardMaterial) {
+      routeMaterial.color.setHex(emergencyMode ? 0xff315f : 0x00e9ff)
+      routeMaterial.emissive.setHex(emergencyMode ? 0xff174e : 0x00d7f0)
+    }
   }, [graph.roads, path, edges, altEdges, selectedRoadId, emergencyMode])
 
+  // Effect 6: Main animation loop — collision-free traffic AI, curbside arrival, building-safe drone camera
   useEffect(() => {
-    const scene = sceneRef.current
-    if (!scene) return
+    let frameId = 0
+    let lastTime = 0
+    const cameraTarget = new THREE.Vector3()
+    const desiredPosition = new THREE.Vector3()
+    const resolvedPosition = new THREE.Vector3()
+    const cameraScratch = new THREE.Vector3()
+    const cameraAnchor = new THREE.Vector3()
+    const desiredLookAt = new THREE.Vector3()
+    const mainDirection = new THREE.Vector3(1, 0, 0)
+    const side = new THREE.Vector3()
+    const nextDirection = new THREE.Vector3()
+    const cameraDirection = new THREE.Vector3(1, 0, 0)
+    const cameraHeight = new THREE.Vector3(0, 4.1, 0)
+    const lookHeight = new THREE.Vector3(0, 0.85, 0)
+    const mainPos = new THREE.Vector3()
+    const trafficForward = new THREE.Vector3()
+    const trafficRight = new THREE.Vector3()
+    const otherForward = new THREE.Vector3()
+    let physicsAccumulator = 0
+    let hasCameraDirection = false
 
-    if (routeMeshRef.current) {
-      const routeMesh = routeMeshRef.current
-      scene.remove(routeMesh)
-      routeMesh.geometry.dispose()
-      for (const material of Array.isArray(routeMesh.material) ? routeMesh.material : [routeMesh.material]) {
-        material.dispose()
+    const animate = (time: number) => {
+      const delta = lastTime ? Math.min((time - lastTime) / 1000, 0.05) : 0
+      lastTime = time
+
+      const carObject = carRef.current
+      const activeCamera = cameraRef.current
+      const activeBlurPass = blurPassRef.current
+      const activeComposer = composerRef.current
+      const physicsWorld = physicsWorldRef.current
+      const routeData = routeDataRef.current
+      const buildings = buildingBoundsRef.current
+      const trafficVehicles = trafficVehiclesRef.current
+      const isEmergency = emergencyModeRef.current
+
+      let mainActiveOnRoad = false
+      let mainParked = false
+
+      if (routeData && carObject && activeCamera && activeComposer) {
+        const { curve: routeCurve, totalLength } = routeData
+        const routeDuration = Math.max(14, totalLength * 0.58) / VEHICLE_SPEED_MULTIPLIER
+        const currentProgress = progressRef.current
+        const currentPoint = routeCurve.getPointAt(currentProgress)
+        const currentTangent = routeCurve.getTangentAt(currentProgress)
+        mainDirection.set(currentTangent.x, 0, currentTangent.z)
+        if (mainDirection.lengthSq() < 1e-6) mainDirection.set(1, 0, 0)
+        else mainDirection.normalize()
+
+        const mainRightX = -mainDirection.z
+        const mainRightZ = mainDirection.x
+
+        // Compute adaptive speed: smooth arrival braking + forward collision avoidance
+        let targetSpeedFactor = 1
+        const remainingDist = (1 - currentProgress) * totalLength
+        if (remainingDist < 5.0) {
+          targetSpeedFactor = Math.min(targetSpeedFactor, THREE.MathUtils.clamp(remainingDist / 5.0, 0.16, 1))
+        }
+
+        if (currentProgress < 0.999) {
+          for (const vehicle of trafficVehicles) {
+            if (vehicle.waitingToRespawn) continue
+            const dx = vehicle.body.position.x - currentPoint.x
+            const dz = vehicle.body.position.z - currentPoint.z
+            const forwardProj = dx * mainDirection.x + dz * mainDirection.z
+            const lateralProj = Math.abs(dx * mainRightX + dz * mainRightZ)
+            if (forwardProj > 0.15 && forwardProj < 4.4 && lateralProj < 1.15) {
+              if (forwardProj < 2.25) {
+                targetSpeedFactor = 0
+              } else {
+                targetSpeedFactor = Math.min(targetSpeedFactor, (forwardProj - 2.25) / 2.15)
+              }
+            }
+          }
+        } else {
+          targetSpeedFactor = 0
+        }
+
+        const speedEaseRate = targetSpeedFactor < mainSpeedFactorRef.current ? 10.0 : 4.2
+        mainSpeedFactorRef.current += (targetSpeedFactor - mainSpeedFactorRef.current) * (1 - Math.exp(-delta * speedEaseRate))
+
+        if (progressRef.current < 1) {
+          const step = (delta / routeDuration) * mainSpeedFactorRef.current
+          progressRef.current = Math.min(1, progressRef.current + step)
+        }
+
+        const progress = progressRef.current
+        mainParked = progress >= 0.999
+        mainActiveOnRoad = !mainParked
+
+        const position = mainParked ? routeData.pullOverBay.center : routeCurve.getPointAt(progress)
+        if (mainParked) {
+          mainDirection.copy(routeData.pullOverBay.tangent)
+        } else {
+          const tangent = routeCurve.getTangentAt(progress)
+          mainDirection.set(tangent.x, 0, tangent.z)
+          if (mainDirection.lengthSq() < 1e-6) mainDirection.set(1, 0, 0)
+          else mainDirection.normalize()
+        }
+
+        const desiredYaw = mainParked
+          ? routeData.pullOverBay.yaw
+          : Math.atan2(-mainDirection.z, mainDirection.x)
+
+        carObject.visible = true
+        const mainBody = mainVehicleBodyRef.current
+        if (mainBody) {
+          const prevX = mainBody.position.x
+          const prevZ = mainBody.position.z
+          const nextY = ROAD_SURFACE_Y + MAIN_CAR_COLLIDER.y
+          if (delta > 1e-5) {
+            mainBody.velocity.set(
+              (position.x - prevX) / delta,
+              0,
+              (position.z - prevZ) / delta,
+            )
+          } else {
+            mainBody.velocity.set(0, 0, 0)
+          }
+          mainBody.position.set(position.x, nextY, position.z)
+          mainBody.quaternion.setFromAxisAngle(PHYSICS_UP, desiredYaw)
+          mainBody.aabbNeedsUpdate = true
+        }
+
+        carObject.position.set(position.x, ROAD_SURFACE_Y, position.z)
+        carObject.rotation.y = desiredYaw
+        mainPos.set(position.x, ROAD_SURFACE_Y, position.z)
+
+        // Wheel spin & steering angle
+        if (mainParked) {
+          for (const wheel of frontWheelGroupsRef.current) {
+            wheel.rotation.y += (0 - wheel.rotation.y) * (1 - Math.exp(-delta * 6))
+          }
+        } else {
+          const nextTangent = routeCurve.getTangentAt(Math.min(1, progress + 0.035))
+          nextDirection.set(nextTangent.x, 0, nextTangent.z).normalize()
+          const nextYaw = Math.atan2(-nextDirection.z, nextDirection.x)
+          const steeringDelta = Math.atan2(
+            Math.sin(nextYaw - desiredYaw),
+            Math.cos(nextYaw - desiredYaw),
+          )
+          const steeringAngle = THREE.MathUtils.clamp(steeringDelta * 1.8, -0.5, 0.5)
+          for (const wheel of frontWheelGroupsRef.current) wheel.rotation.y = steeringAngle
+        }
+
+        const distanceTravelled = Math.hypot(
+          position.x - previousVehiclePositionRef.current.x,
+          position.z - previousVehiclePositionRef.current.z,
+        )
+        previousVehiclePositionRef.current.set(position.x, ROAD_SURFACE_Y, position.z)
+
+        const wheelRotation = distanceTravelled / 0.36
+        for (const wheel of wheelGroupsRef.current) wheel.rotation.z += wheelRotation
+
+        const isMoving = distanceTravelled > 0.002 && !mainParked
+        for (const motionBlurGroup of motionBlurGroupsRef.current) {
+          motionBlurGroup.visible = isMoving
+        }
+        if (tailLightMaterialRef.current) {
+          // Brighter brake/parked lights when slowing or parked in bay
+          tailLightMaterialRef.current.emissiveIntensity = mainParked || mainSpeedFactorRef.current < 0.45 ? 3.4 : 1.8
+        }
+
+        if (!hasCameraDirection) {
+          cameraDirection.copy(mainDirection)
+          hasCameraDirection = true
+        } else {
+          cameraDirection.lerp(mainDirection, 1 - Math.exp(-delta * 2.0)).normalize()
+        }
+
+        side.set(-cameraDirection.z, 0, cameraDirection.x)
+        cameraAnchor.set(mainPos.x, mainPos.y + 1.15, mainPos.z)
+
+        if (mainParked) {
+          // Elevated 3/4 view showing the car parked cleanly off the main road while traffic passes
+          desiredPosition
+            .copy(mainPos)
+            .addScaledVector(cameraDirection, -6.8)
+            .addScaledVector(side, -routeData.pullOverBay.side * 2.4)
+            .add(cameraHeight)
+          desiredPosition.y += 0.9
+          desiredLookAt.copy(mainPos).addScaledVector(cameraDirection, 1.2).add(lookHeight)
+        } else {
+          desiredPosition
+            .copy(mainPos)
+            .addScaledVector(cameraDirection, -8.2)
+            .addScaledVector(side, 0.75)
+            .add(cameraHeight)
+          desiredLookAt.copy(mainPos).addScaledVector(cameraDirection, 7.8).add(lookHeight)
+        }
+
+        resolveDroneCameraPosition(cameraAnchor, desiredPosition, buildings, resolvedPosition, cameraScratch)
+
+        const cameraEase = 1 - Math.exp(-delta * 2.5)
+        activeCamera.position.lerp(resolvedPosition, cameraEase)
+        enforceCameraOutsideBuildings(cameraAnchor, activeCamera.position, buildings)
+        cameraTarget.lerp(desiredLookAt, cameraEase)
+        activeCamera.lookAt(cameraTarget)
+
+        if (activeBlurPass) {
+          activeBlurPass.uniforms['uStrength'].value = isMoving ? 0.002 : 0
+        }
+      } else if (activeCamera && activeComposer) {
+        if (carRef.current) carRef.current.visible = false
+        for (const motionBlurGroup of motionBlurGroupsRef.current) {
+          motionBlurGroup.visible = false
+        }
+        desiredPosition.set(0, 24, 34)
+        desiredLookAt.set(0, 0, 0)
+        const cameraEase = 1 - Math.exp(-delta * 2.2)
+        activeCamera.position.lerp(desiredPosition, cameraEase)
+        cameraTarget.lerp(desiredLookAt, cameraEase)
+        activeCamera.lookAt(cameraTarget)
+        if (activeBlurPass) activeBlurPass.uniforms['uStrength'].value = 0
       }
-      routeMeshRef.current = null
-    }
-    if (altRouteMeshRef.current) {
-      const altRouteMesh = altRouteMeshRef.current
-      scene.remove(altRouteMesh)
-      altRouteMesh.geometry.dispose()
-      for (const material of Array.isArray(altRouteMesh.material) ? altRouteMesh.material : [altRouteMesh.material]) {
-        material.dispose()
+
+      // Update traffic vehicles with collision avoidance, intersection yielding, and clean respawns
+      for (let i = 0; i < trafficVehicles.length; i++) {
+        const vehicle = trafficVehicles[i]
+
+        if (vehicle.waitingToRespawn) {
+          const spawnPose = getTrafficPose(vehicle.curve, 0.04, vehicle.direction, vehicle.laneOffset)
+          let clearToSpawn = true
+
+          if (mainActiveOnRoad) {
+            const dx = mainPos.x - spawnPose.position.x
+            const dz = mainPos.z - spawnPose.position.z
+            if (dx * dx + dz * dz < 16) clearToSpawn = false
+          }
+
+          if (clearToSpawn) {
+            for (let j = 0; j < trafficVehicles.length; j++) {
+              if (i === j || trafficVehicles[j].waitingToRespawn) continue
+              const other = trafficVehicles[j]
+              const dx = other.body.position.x - spawnPose.position.x
+              const dz = other.body.position.z - spawnPose.position.z
+              if (dx * dx + dz * dz < 12) {
+                clearToSpawn = false
+                break
+              }
+            }
+          }
+
+          if (clearToSpawn) {
+            vehicle.phase = 0.04
+            vehicle.currentSpeed = vehicle.baseSpeed * 0.5
+            vehicle.currentLaneOffset = vehicle.laneOffset
+            vehicle.waitingToRespawn = false
+            vehicle.yaw = spawnPose.yaw
+            vehicle.body.position.set(spawnPose.position.x, spawnPose.position.y, spawnPose.position.z)
+            vehicle.body.velocity.set(0, 0, 0)
+            vehicle.body.quaternion.setFromAxisAngle(PHYSICS_UP, spawnPose.yaw)
+            vehicle.object.position.set(spawnPose.position.x, ROAD_SURFACE_Y, spawnPose.position.z)
+            vehicle.object.rotation.y = spawnPose.yaw
+            vehicle.object.visible = true
+          }
+          continue
+        }
+
+        const currentPose = getTrafficPose(vehicle.curve, vehicle.phase, vehicle.direction, vehicle.currentLaneOffset)
+        trafficForward.copy(currentPose.tangent)
+        trafficRight.set(-trafficForward.z, 0, trafficForward.x)
+
+        let targetSpeed = vehicle.baseSpeed
+        let targetLaneOffset = vehicle.laneOffset
+
+        // Yield to active main car (parked car in curbside bay is off-road and does not block traffic)
+        if (mainActiveOnRoad) {
+          const dx = mainPos.x - currentPose.position.x
+          const dz = mainPos.z - currentPose.position.z
+          const dist = Math.hypot(dx, dz)
+          const forwardProj = dx * trafficForward.x + dz * trafficForward.z
+          const lateralProj = Math.abs(dx * trafficRight.x + dz * trafficRight.z)
+          const headingDot = mainDirection.x * trafficForward.x + mainDirection.z * trafficForward.z
+
+          if (forwardProj > -0.35 && forwardProj < 5.0 && lateralProj < 1.35) {
+            // Main car is directly ahead or crossing in front
+            if (forwardProj < 2.6) {
+              targetSpeed = 0
+            } else {
+              targetSpeed = Math.min(targetSpeed, vehicle.baseSpeed * ((forwardProj - 2.6) / 2.4))
+            }
+          } else if (dist < 4.5 && Math.abs(headingDot) < 0.65 && forwardProj > -0.5) {
+            // Intersection cross-traffic yields to main car
+            targetSpeed = 0
+          }
+
+          if (isEmergency && dist < 7.2 && lateralProj < 2.2) {
+            // Pull toward outer curb and yield for emergency vehicle
+            targetLaneOffset = vehicle.laneOffset + 0.36
+            targetSpeed = Math.min(targetSpeed, vehicle.baseSpeed * 0.15)
+          } else if (forwardProj < 0 && forwardProj > -6.0 && lateralProj < 1.1 && headingDot > 0.55) {
+            // Main car approaching from behind in same lane: keep smooth flow or shift slightly right
+            targetLaneOffset = vehicle.laneOffset + 0.28
+          }
+        }
+
+        // Check against all other traffic vehicles for safe spacing & intersection yielding
+        for (let j = 0; j < trafficVehicles.length; j++) {
+          if (i === j || trafficVehicles[j].waitingToRespawn) continue
+          const other = trafficVehicles[j]
+          const dx = other.body.position.x - currentPose.position.x
+          const dz = other.body.position.z - currentPose.position.z
+          const dist = Math.hypot(dx, dz)
+          if (dist > 4.5) continue
+
+          const forwardProj = dx * trafficForward.x + dz * trafficForward.z
+          const lateralProj = Math.abs(dx * trafficRight.x + dz * trafficRight.z)
+          otherForward.set(Math.cos(other.yaw), 0, -Math.sin(other.yaw))
+          const headingDot = otherForward.x * trafficForward.x + otherForward.z * trafficForward.z
+
+          if (forwardProj > 0 && forwardProj < 3.4 && lateralProj < 1.0 && headingDot > 0.4) {
+            // Same-lane following distance
+            if (forwardProj < 2.0) {
+              targetSpeed = 0
+            } else {
+              targetSpeed = Math.min(targetSpeed, other.currentSpeed)
+            }
+          } else if (dist < 3.4 && forwardProj > -0.35 && Math.abs(headingDot) < 0.65) {
+            // Crossing intersection: yield if other vehicle is further ahead or has priority index
+            if (forwardProj > 0.25 || (Math.abs(forwardProj) <= 0.25 && i > j)) {
+              targetSpeed = 0
+            }
+          }
+        }
+
+        const speedEase = targetSpeed < vehicle.currentSpeed ? 9.5 : 4.0
+        vehicle.currentSpeed += (targetSpeed - vehicle.currentSpeed) * (1 - Math.exp(-delta * speedEase))
+        vehicle.currentLaneOffset += (targetLaneOffset - vehicle.currentLaneOffset) * (1 - Math.exp(-delta * 4.5))
+
+        const nextPhase = vehicle.phase + delta * vehicle.currentSpeed
+        if (nextPhase >= 0.96) {
+          // Cleanly park off-world until road start is clear (prevents cross-city jump collisions)
+          vehicle.waitingToRespawn = true
+          vehicle.object.visible = false
+          vehicle.body.position.set(0, -50, 0)
+          vehicle.body.velocity.set(0, 0, 0)
+          continue
+        }
+
+        vehicle.phase = nextPhase
+        const nextPose = getTrafficPose(vehicle.curve, vehicle.phase, vehicle.direction, vehicle.currentLaneOffset)
+        if (delta > 1e-5) {
+          vehicle.body.velocity.set(
+            (nextPose.position.x - vehicle.body.position.x) / delta,
+            0,
+            (nextPose.position.z - vehicle.body.position.z) / delta,
+          )
+        } else {
+          vehicle.body.velocity.set(0, 0, 0)
+        }
+        vehicle.body.position.set(nextPose.position.x, nextPose.position.y, nextPose.position.z)
+        vehicle.yaw = nextPose.yaw
+        vehicle.body.quaternion.setFromAxisAngle(PHYSICS_UP, vehicle.yaw)
+        vehicle.body.aabbNeedsUpdate = true
+
+        vehicle.object.position.set(nextPose.position.x, ROAD_SURFACE_Y, nextPose.position.z)
+        vehicle.object.rotation.y = vehicle.yaw
       }
-      altRouteMeshRef.current = null
+
+      physicsAccumulator += delta
+      if (physicsWorld && physicsAccumulator > 0) {
+        physicsWorld.step(PHYSICS_STEP, physicsAccumulator, 2)
+        physicsAccumulator = 0
+      }
+
+      activeComposer?.render(delta)
+      frameId = window.requestAnimationFrame(animate)
     }
 
-    const curve = routeCurve
-    progressRef.current = 0
-    previousProgressRef.current = 0
-    if (curve) {
-      const route = new THREE.Mesh(
-        new THREE.TubeGeometry(curve, Math.max(48, path.length * 28), 0.095, 8, false),
-        new THREE.MeshStandardMaterial({
-          color: 0x00e9ff,
-          emissive: 0x00d7f0,
-          emissiveIntensity: 1.8,
-          roughness: 0.24,
-          metalness: 0.1,
-        }),
-      )
-      route.position.y = 0.18
-      routeMeshRef.current = route
-      scene.add(route)
-    }
-
-    const alternative = alternativeCurve
-    if (alternative) {
-      const route = new THREE.Mesh(
-        new THREE.TubeGeometry(alternative, Math.max(40, altPath.length * 22), 0.05, 6, false),
-        new THREE.MeshStandardMaterial({
-          color: 0x4caeff,
-          emissive: 0x2588ff,
-          emissiveIntensity: 0.65,
-          transparent: true,
-          opacity: 0.58,
-        }),
-      )
-      route.position.y = 0.16
-      altRouteMeshRef.current = route
-      scene.add(route)
-    }
-  }, [routeCurve, alternativeCurve, path.length, altPath.length])
-
-  useEffect(() => {
-    const material = routeMeshRef.current?.material
-    if (!(material instanceof THREE.MeshStandardMaterial)) return
-    material.color.setHex(emergencyMode ? 0xff315f : 0x00e9ff)
-    material.emissive.setHex(emergencyMode ? 0xff174e : 0x00d7f0)
-  }, [emergencyMode, routeCurve])
+    frameId = window.requestAnimationFrame(animate)
+    return () => window.cancelAnimationFrame(frameId)
+  }, [])
 
   const handleCanvasClick = useCallback((event: MouseEvent<HTMLCanvasElement>) => {
     const canvas = event.currentTarget
@@ -1350,8 +2139,8 @@ export function CityMap({
     if (!camera) return
     const raycaster = raycasterRef.current
     raycaster.setFromCamera(pointerRef.current, camera)
-    const intersections = raycaster.intersectObjects(roadVisualsRef.current.map(visual => visual.hitArea), false)
-    const road = intersections[0]?.object.userData.road as Road | undefined
+    const hitResults = raycaster.intersectObjects(roadVisualsRef.current.map(visual => visual.hitArea), false)
+    const road = hitResults[0]?.object.userData.road as Road | undefined
     if (road) {
       event.stopPropagation()
       callbackRef.current.onRoadClick(road, event)
