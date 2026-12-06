@@ -17,6 +17,7 @@ interface Props {
   emergencyMode: boolean
   onRoadClick: (road: Road, event: MouseEvent<HTMLCanvasElement>) => void
   onSVGClick: () => void
+  onArrival?: () => void
 }
 
 interface RoadVisual {
@@ -69,13 +70,26 @@ interface RouteData {
   roadDirections: Map<string, 1 | -1>
 }
 
+interface SpeedTrailMesh {
+  mesh: THREE.Mesh
+  material: THREE.MeshBasicMaterial
+  baseX: number
+}
+
+interface AfterimageLayer {
+  group: THREE.Group
+  materials: THREE.MeshBasicMaterial[]
+  baseOffset: number
+  baseOpacity: number
+}
+
 const WORLD_SCALE = 0.55
 const ROAD_WIDTH = 3.2
 const MAIN_LANE_OFFSET = 0.82
 const NPC_LANE_OFFSET = 0.82
 const ROAD_SURFACE_Y = 0.035
 const MAIN_CAR_SCALE = 0.62
-const MAIN_CAR_COLLIDER = new CANNON.Vec3(0.84, 0.25, 0.44)
+const MAIN_CAR_COLLIDER = new CANNON.Vec3(0.86, 0.25, 0.44)
 const TRAFFIC_CAR_COLLIDER = new CANNON.Vec3(0.52, 0.22, 0.28)
 const PHYSICS_UP = new CANNON.Vec3(0, 1, 0)
 const PHYSICS_STEP = 1 / 60
@@ -117,11 +131,13 @@ const TRAFFIC_COLORS = {
   closed: 0x657184,
 }
 
+// Racing-game radial zoom motion blur + subtle peripheral chromatic aberration
 const MOTION_BLUR_SHADER = {
   uniforms: {
     tDiffuse: { value: null },
     uStrength: { value: 0 },
-    uDirection: { value: new THREE.Vector2(0, 1) },
+    uChromatic: { value: 0 },
+    uCenter: { value: new THREE.Vector2(0.5, 0.44) },
   },
   vertexShader: `
     varying vec2 vUv;
@@ -133,19 +149,36 @@ const MOTION_BLUR_SHADER = {
   fragmentShader: `
     uniform sampler2D tDiffuse;
     uniform float uStrength;
-    uniform vec2 uDirection;
+    uniform float uChromatic;
+    uniform vec2 uCenter;
     varying vec2 vUv;
 
     void main() {
-      vec4 color = vec4(0.0);
+      if (uStrength <= 0.0001) {
+        gl_FragColor = texture2D(tDiffuse, vUv);
+        return;
+      }
+
+      vec2 offsetVec = vUv - uCenter;
+      float dist = length(offsetVec);
+      float edgeMask = smoothstep(0.09, 0.62, dist);
+      vec2 dir = dist > 0.0001 ? (offsetVec / dist) : vec2(0.0);
+      vec2 stepVec = dir * uStrength * edgeMask;
+
+      vec3 accum = vec3(0.0);
       float weightSum = 0.0;
-      for (int i = 0; i < 9; i++) {
-        float offset = (float(i) / 8.0) - 0.5;
-        float weight = 1.0 - abs(offset) * 0.65;
-        color += texture2D(tDiffuse, vUv + uDirection * uStrength * offset) * weight;
+      for (int i = 0; i < 11; i++) {
+        float t = float(i) / 10.0;
+        float weight = 1.0 - t * 0.65;
+        vec2 sampleUv = clamp(vUv - stepVec * t, vec2(0.001), vec2(0.999));
+        vec2 chromaShift = dir * uChromatic * edgeMask * t;
+        float r = texture2D(tDiffuse, clamp(sampleUv + chromaShift, vec2(0.001), vec2(0.999))).r;
+        float g = texture2D(tDiffuse, sampleUv).g;
+        float b = texture2D(tDiffuse, clamp(sampleUv - chromaShift, vec2(0.001), vec2(0.999))).b;
+        accum += vec3(r, g, b) * weight;
         weightSum += weight;
       }
-      gl_FragColor = color / weightSum;
+      gl_FragColor = vec4(accum / weightSum, 1.0);
     }
   `,
 }
@@ -180,202 +213,392 @@ function sampleRoadCurves(
 
 function createCar() {
   const car = new THREE.Group()
-  const bodyMaterial = new THREE.MeshPhysicalMaterial({
-    color: 0x12b8cf,
-    metalness: 0.72,
-    roughness: 0.24,
-    clearcoat: 0.9,
-    clearcoatRoughness: 0.18,
-  })
-  const darkMaterial = new THREE.MeshStandardMaterial({ color: 0x101923, metalness: 0.35, roughness: 0.5 })
-  const glassMaterial = new THREE.MeshPhysicalMaterial({
-    color: 0x0b2430,
-    emissive: 0x06151c,
-    metalness: 0.58,
-    roughness: 0.12,
-    clearcoat: 1,
-    clearcoatRoughness: 0.08,
-  })
-  const wheelMaterial = new THREE.MeshStandardMaterial({ color: 0x090d12, roughness: 0.8 })
-  const rimMaterial = new THREE.MeshStandardMaterial({ color: 0x9caab5, metalness: 0.82, roughness: 0.28 })
-  const wheelGroups: THREE.Group[] = []
-  const frontWheelGroups: THREE.Group[] = []
+  // Separate chassis group for realistic suspension roll/pitch
+  const chassis = new THREE.Group()
+  car.add(chassis)
 
-  const addBox = (
-    geometry: THREE.BoxGeometry,
+  const bodyMaterial = new THREE.MeshPhysicalMaterial({
+    color: 0x0ea5c6,
+    emissive: 0x052834,
+    emissiveIntensity: 0.45,
+    metalness: 0.84,
+    roughness: 0.16,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.06,
+  })
+  const carbonMaterial = new THREE.MeshStandardMaterial({
+    color: 0x0f1620,
+    metalness: 0.45,
+    roughness: 0.42,
+  })
+  const glassMaterial = new THREE.MeshPhysicalMaterial({
+    color: 0x071a26,
+    emissive: 0x04131c,
+    metalness: 0.62,
+    roughness: 0.08,
+    clearcoat: 1,
+    clearcoatRoughness: 0.04,
+    transparent: true,
+    opacity: 0.88,
+  })
+  const interiorMaterial = new THREE.MeshStandardMaterial({
+    color: 0x161f2a,
+    roughness: 0.85,
+    metalness: 0.12,
+  })
+  const chromeMaterial = new THREE.MeshStandardMaterial({
+    color: 0xcbd5e1,
+    metalness: 0.92,
+    roughness: 0.18,
+  })
+  const wheelRubberMaterial = new THREE.MeshStandardMaterial({ color: 0x0b0f14, roughness: 0.86, metalness: 0.08 })
+  const alloyMaterial = new THREE.MeshStandardMaterial({ color: 0xd0dce5, metalness: 0.9, roughness: 0.2 })
+  const rotorMaterial = new THREE.MeshStandardMaterial({ color: 0x7b8894, metalness: 0.85, roughness: 0.35 })
+  const caliperMaterial = new THREE.MeshStandardMaterial({
+    color: 0x00e5ff,
+    emissive: 0x00a8c6,
+    emissiveIntensity: 0.7,
+    metalness: 0.5,
+    roughness: 0.3,
+  })
+  const wheelBlurMaterial = new THREE.MeshBasicMaterial({
+    color: 0x9bd7e8,
+    transparent: true,
+    opacity: 0,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  })
+
+  const wheelSpinGroups: THREE.Group[] = []
+  const frontSteerGroups: THREE.Group[] = []
+
+  const addMesh = (
+    parent: THREE.Object3D,
+    geometry: THREE.BufferGeometry,
     material: THREE.Material,
     position: [number, number, number],
+    rotation: [number, number, number] = [0, 0, 0],
+    castShadow = true,
   ) => {
     const mesh = new THREE.Mesh(geometry, material)
     mesh.position.set(...position)
-    mesh.castShadow = true
+    mesh.rotation.set(...rotation)
+    mesh.castShadow = castShadow
     mesh.receiveShadow = true
-    car.add(mesh)
+    parent.add(mesh)
     return mesh
   }
 
-  const bodyShape = new THREE.Shape()
-  bodyShape.moveTo(-1.72, 0.35)
-  bodyShape.lineTo(1.68, 0.35)
-  bodyShape.lineTo(1.9, 0.53)
-  bodyShape.lineTo(1.52, 0.83)
-  bodyShape.lineTo(0.82, 0.94)
-  bodyShape.lineTo(-1.08, 0.91)
-  bodyShape.lineTo(-1.72, 0.72)
-  bodyShape.closePath()
-  const bodyGeometry = new THREE.ExtrudeGeometry(bodyShape, {
-    depth: 1.48,
+  // Sculpted GT lower fuselage profile
+  const lowerShape = new THREE.Shape()
+  lowerShape.moveTo(-1.92, 0.28)
+  lowerShape.lineTo(1.88, 0.26)
+  lowerShape.lineTo(2.08, 0.42)
+  lowerShape.lineTo(1.96, 0.68)
+  lowerShape.lineTo(1.36, 0.85)
+  lowerShape.lineTo(0.86, 0.92)
+  lowerShape.lineTo(-1.12, 0.95)
+  lowerShape.lineTo(-1.86, 0.88)
+  lowerShape.lineTo(-1.98, 0.62)
+  lowerShape.closePath()
+  const lowerGeometry = new THREE.ExtrudeGeometry(lowerShape, {
+    depth: 1.54,
     bevelEnabled: true,
-    bevelSegments: 3,
-    bevelSize: 0.07,
-    bevelThickness: 0.06,
+    bevelSegments: 4,
+    bevelSize: 0.085,
+    bevelThickness: 0.08,
   })
-  bodyGeometry.translate(0, 0, -0.74)
-  const body = new THREE.Mesh(bodyGeometry, bodyMaterial)
-  body.castShadow = true
-  body.receiveShadow = true
-  car.add(body)
+  lowerGeometry.translate(0, 0, -0.77)
+  const lowerBody = new THREE.Mesh(lowerGeometry, bodyMaterial)
+  lowerBody.castShadow = true
+  lowerBody.receiveShadow = true
+  chassis.add(lowerBody)
 
-  const cabinShape = new THREE.Shape()
-  cabinShape.moveTo(-1.03, 0.83)
-  cabinShape.lineTo(0.86, 0.84)
-  cabinShape.lineTo(0.43, 1.52)
-  cabinShape.lineTo(-0.4, 1.52)
-  cabinShape.lineTo(-0.95, 1.12)
-  cabinShape.closePath()
-  const cabinGeometry = new THREE.ExtrudeGeometry(cabinShape, {
+  // Sculpted hood power bulge
+  addMesh(chassis, new THREE.BoxGeometry(0.95, 0.09, 0.86), bodyMaterial, [1.28, 0.86, 0], [0, 0, -0.14])
+
+  // Fastback glass greenhouse + sleek roof
+  const greenhouseShape = new THREE.Shape()
+  greenhouseShape.moveTo(-1.26, 0.9)
+  greenhouseShape.lineTo(0.92, 0.89)
+  greenhouseShape.lineTo(0.38, 1.44)
+  greenhouseShape.lineTo(-0.46, 1.45)
+  greenhouseShape.closePath()
+  const greenhouseGeometry = new THREE.ExtrudeGeometry(greenhouseShape, {
     depth: 1.18,
     bevelEnabled: true,
-    bevelSegments: 2,
-    bevelSize: 0.035,
-    bevelThickness: 0.035,
+    bevelSegments: 3,
+    bevelSize: 0.04,
+    bevelThickness: 0.04,
   })
-  cabinGeometry.translate(0, 0, -0.59)
-  const cabin = new THREE.Mesh(cabinGeometry, bodyMaterial)
-  cabin.castShadow = true
-  cabin.receiveShadow = true
-  car.add(cabin)
+  greenhouseGeometry.translate(0, 0, -0.59)
+  const greenhouse = new THREE.Mesh(greenhouseGeometry, glassMaterial)
+  greenhouse.castShadow = true
+  chassis.add(greenhouse)
 
-  addBox(new THREE.BoxGeometry(1.28, 0.055, 0.64), darkMaterial, [-0.08, 1.535, 0])
-  addBox(new THREE.BoxGeometry(0.13, 0.12, 0.22), darkMaterial, [0.62, 0.95, 0.79])
-  addBox(new THREE.BoxGeometry(0.13, 0.12, 0.22), darkMaterial, [0.62, 0.95, -0.79])
-  addBox(new THREE.BoxGeometry(0.16, 0.11, 1.25), darkMaterial, [1.73, 0.42, 0])
-  addBox(new THREE.BoxGeometry(0.14, 0.1, 1.45), darkMaterial, [-1.72, 0.38, 0])
-  addBox(new THREE.BoxGeometry(0.3, 0.16, 0.05), darkMaterial, [1.84, 0.54, 0])
-  addBox(new THREE.BoxGeometry(0.76, 0.16, 0.05), darkMaterial, [-1.83, 0.55, 0])
-  addBox(new THREE.BoxGeometry(0.34, 0.08, 0.5), darkMaterial, [1.84, 0.64, 0])
-  addBox(new THREE.BoxGeometry(1.8, 0.08, 0.045), darkMaterial, [-0.15, 0.51, 0.75])
-  addBox(new THREE.BoxGeometry(1.8, 0.08, 0.045), darkMaterial, [-0.15, 0.51, -0.75])
-  const trimMaterial = new THREE.MeshStandardMaterial({ color: 0x80939e, metalness: 0.8, roughness: 0.3 })
+  // Painted roof arches & panoramic glass roof cap
+  addMesh(chassis, new THREE.BoxGeometry(0.86, 0.05, 0.96), carbonMaterial, [-0.04, 1.47, 0])
+  for (const side of [-1, 1]) {
+    addMesh(chassis, new THREE.BoxGeometry(1.18, 0.075, 0.09), bodyMaterial, [-0.1, 1.43, side * 0.56])
+    // A-pillar and C-pillar body rails
+    addMesh(chassis, new THREE.BoxGeometry(0.68, 0.06, 0.07), bodyMaterial, [0.64, 1.16, side * 0.59], [0, 0, -0.72])
+    addMesh(chassis, new THREE.BoxGeometry(0.88, 0.065, 0.085), bodyMaterial, [-0.84, 1.17, side * 0.58], [0, 0, 0.62])
+    // Widebody shoulder haunches over rear wheels
+    addMesh(chassis, new THREE.BoxGeometry(1.12, 0.3, 0.14), bodyMaterial, [-1.05, 0.72, side * 0.8], [0, 0, 0.04])
+    addMesh(chassis, new THREE.BoxGeometry(0.95, 0.26, 0.12), bodyMaterial, [1.14, 0.64, side * 0.79], [0, 0, -0.05])
+    // Carbon side skirts & flush door handles
+    addMesh(chassis, new THREE.BoxGeometry(2.1, 0.09, 0.12), carbonMaterial, [0.02, 0.27, side * 0.84])
+    addMesh(chassis, new THREE.BoxGeometry(0.24, 0.032, 0.03), chromeMaterial, [-0.15, 0.86, side * 0.855])
+    // Side mirror stalk + housing
+    addMesh(chassis, new THREE.BoxGeometry(0.09, 0.05, 0.14), carbonMaterial, [0.58, 0.96, side * 0.78])
+    addMesh(chassis, new THREE.BoxGeometry(0.18, 0.1, 0.16), bodyMaterial, [0.56, 0.99, side * 0.9])
+  }
+
+  // Subtle dark interior seats & dash visible through tinted glass
+  addMesh(chassis, new THREE.BoxGeometry(0.42, 0.24, 1.02), interiorMaterial, [0.46, 0.98, 0], [0, 0, 0], false)
+  for (const side of [-1, 1]) {
+    addMesh(chassis, new THREE.BoxGeometry(0.26, 0.42, 0.34), interiorMaterial, [-0.22, 1.06, side * 0.28], [0, 0, 0.2], false)
+  }
+
+  // Front aero splitter, intake grille, and horizontal slats
+  addMesh(chassis, new THREE.BoxGeometry(0.32, 0.055, 1.66), carbonMaterial, [1.96, 0.25, 0])
+  addMesh(chassis, new THREE.BoxGeometry(0.1, 0.24, 1.24), carbonMaterial, [2.04, 0.43, 0])
+  for (const y of [0.38, 0.47]) {
+    addMesh(chassis, new THREE.BoxGeometry(0.06, 0.025, 1.18), chromeMaterial, [2.08, y, 0], [0, 0, 0], false)
+  }
+
+  // Rear diffuser with vertical aero fins + dual exhaust tips + pedestal GT spoiler
+  addMesh(chassis, new THREE.BoxGeometry(0.22, 0.2, 1.56), carbonMaterial, [-1.96, 0.33, 0])
+  for (const z of [-0.55, -0.25, 0.25, 0.55]) {
+    addMesh(chassis, new THREE.BoxGeometry(0.18, 0.16, 0.035), carbonMaterial, [-2.02, 0.3, z], [0, 0, 0], false)
+  }
+  for (const z of [-0.42, 0.42]) {
+    addMesh(chassis, new THREE.CylinderGeometry(0.055, 0.055, 0.14, 12), chromeMaterial, [-2.04, 0.33, z], [0, 0, Math.PI / 2], false)
+  }
+  // Rear GT spoiler wing
+  for (const z of [-0.48, 0.48]) {
+    addMesh(chassis, new THREE.BoxGeometry(0.12, 0.2, 0.05), carbonMaterial, [-1.76, 1.01, z])
+  }
+  addMesh(chassis, new THREE.BoxGeometry(0.26, 0.045, 1.56), carbonMaterial, [-1.84, 1.12, 0], [0, 0, 0.08])
+
+  // Glowing plate
   const plateMaterial = new THREE.MeshStandardMaterial({
-    color: 0xc3d1d8,
-    emissive: 0x31404a,
-    emissiveIntensity: 0.28,
-    metalness: 0.35,
-    roughness: 0.42,
+    color: 0xdbeafe,
+    emissive: 0x38bdf8,
+    emissiveIntensity: 0.35,
+    roughness: 0.35,
   })
-  addBox(new THREE.BoxGeometry(0.035, 0.14, 0.42), plateMaterial, [-1.815, 0.55, 0])
-  addBox(new THREE.BoxGeometry(0.06, 0.055, 0.72), darkMaterial, [-1.67, 1.02, 0])
-  for (const side of [-1, 1]) {
-    addBox(new THREE.BoxGeometry(0.22, 0.035, 0.025), trimMaterial, [-0.38, 0.88, side * 0.765])
-    addBox(new THREE.BoxGeometry(0.035, 0.28, 0.018), darkMaterial, [0.52, 0.72, side * 0.754])
+  addMesh(chassis, new THREE.BoxGeometry(0.03, 0.13, 0.44), plateMaterial, [-2.01, 0.56, 0], [0, 0, 0], false)
+
+  // Detailed LED headlights + DRL strip + volumetric headlight road cones
+  const headlightMaterial = new THREE.MeshStandardMaterial({
+    color: 0xe6fdff,
+    emissive: 0x99f6ff,
+    emissiveIntensity: 4.0,
+  })
+  const beamMaterial = new THREE.MeshBasicMaterial({
+    color: 0x7ceeff,
+    transparent: true,
+    opacity: 0.11,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  })
+  for (const z of [-0.56, 0.56]) {
+    addMesh(chassis, new THREE.BoxGeometry(0.12, 0.11, 0.38), headlightMaterial, [1.98, 0.64, z], [0, z > 0 ? -0.18 : 0.18, 0], false)
+    // Forward volumetric headlight cone
+    const beam = new THREE.Mesh(new THREE.ConeGeometry(0.95, 4.6, 18, 1, true), beamMaterial)
+    beam.position.set(4.25, 0.42, z * 0.95)
+    beam.rotation.z = Math.PI / 2 + 0.06
+    chassis.add(beam)
   }
 
-  for (const side of [-1, 1]) {
-    addBox(new THREE.BoxGeometry(0.68, 0.32, 0.035), glassMaterial, [-0.12, 1.19, side * 0.615])
+  // Full-width modern LED taillight bar + side blades
+  const tailLightMaterial = new THREE.MeshStandardMaterial({
+    color: 0xff284f,
+    emissive: 0xff123c,
+    emissiveIntensity: 2.2,
+  })
+  addMesh(chassis, new THREE.BoxGeometry(0.06, 0.085, 1.46), tailLightMaterial, [-1.99, 0.72, 0], [0, 0, 0], false)
+  for (const z of [-0.62, 0.62]) {
+    addMesh(chassis, new THREE.BoxGeometry(0.09, 0.14, 0.26), tailLightMaterial, [-1.98, 0.72, z], [0, 0, 0], false)
   }
-  addBox(new THREE.BoxGeometry(0.035, 0.32, 0.92), glassMaterial, [-1.04, 1.18, 0])
-  addBox(new THREE.BoxGeometry(0.035, 0.32, 0.92), glassMaterial, [0.79, 1.18, 0])
-  addBox(new THREE.BoxGeometry(0.08, 0.12, 1.18), darkMaterial, [0.66, 1.07, 0])
-  addBox(new THREE.BoxGeometry(0.08, 0.12, 1.18), darkMaterial, [-0.94, 1.07, 0])
-  addBox(new THREE.BoxGeometry(0.08, 0.2, 0.9), darkMaterial, [1.76, 0.54, 0])
-  addBox(new THREE.BoxGeometry(0.08, 0.18, 1.48), darkMaterial, [-1.76, 0.51, 0])
 
-  const tireGeometry = new THREE.CylinderGeometry(0.36, 0.36, 0.25, 20)
-  const rimGeometry = new THREE.CylinderGeometry(0.21, 0.21, 0.27, 16)
-  for (const x of [-1.06, 1.05]) {
-    for (const z of [-0.81, 0.81]) {
-      const arch = new THREE.Mesh(
-        new THREE.TorusGeometry(0.39, 0.055, 7, 18, Math.PI),
-        darkMaterial,
-      )
-      arch.position.set(x, 0.38, z * 0.91)
+  // Subtle chassis underglow
+  const underglowMaterial = new THREE.MeshBasicMaterial({
+    color: 0x00f0ff,
+    transparent: true,
+    opacity: 0.22,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  })
+  const underglow = new THREE.Mesh(new THREE.PlaneGeometry(3.7, 1.85), underglowMaterial)
+  underglow.rotation.x = -Math.PI / 2
+  underglow.position.set(0, 0.08, 0)
+  car.add(underglow)
+
+  // Detailed multi-spoke wheels with inner brake disc, painted caliper, and spin-blur disc
+  const tireGeometry = new THREE.CylinderGeometry(0.39, 0.39, 0.28, 24)
+  const rimBarrelGeometry = new THREE.CylinderGeometry(0.26, 0.26, 0.295, 20)
+  const hubGeometry = new THREE.CylinderGeometry(0.07, 0.07, 0.31, 12)
+  const spokeGeometry = new THREE.BoxGeometry(0.46, 0.045, 0.03)
+  const rotorGeometry = new THREE.CylinderGeometry(0.21, 0.21, 0.06, 18)
+  const caliperGeometry = new THREE.BoxGeometry(0.11, 0.17, 0.09)
+  const blurRingGeometry = new THREE.RingGeometry(0.09, 0.255, 24)
+
+  for (const x of [-1.22, 1.24]) {
+    for (const side of [-1, 1]) {
+      const z = side * 0.82
+      // Fender wheel arch lip
+      const arch = new THREE.Mesh(new THREE.TorusGeometry(0.44, 0.055, 8, 20, Math.PI), carbonMaterial)
+      arch.position.set(x, 0.4, side * 0.81)
       arch.castShadow = true
-      car.add(arch)
-      const wheel = new THREE.Group()
-      wheel.position.set(x, 0.38, z)
-      const tire = new THREE.Mesh(tireGeometry, wheelMaterial)
+      chassis.add(arch)
+
+      const wheelHousing = new THREE.Group()
+      wheelHousing.position.set(x, 0.39, z)
+
+      // Stationary brake caliper inside wheel
+      const caliper = new THREE.Mesh(caliperGeometry, caliperMaterial)
+      caliper.position.set(x > 0 ? -0.13 : 0.13, 0.05, -side * 0.04)
+      wheelHousing.add(caliper)
+
+      // Spinning wheel assembly
+      const spinGroup = new THREE.Group()
+      const tire = new THREE.Mesh(tireGeometry, wheelRubberMaterial)
       tire.rotation.x = Math.PI / 2
       tire.castShadow = true
-      wheel.add(tire)
-      const rim = new THREE.Mesh(rimGeometry, rimMaterial)
-      rim.rotation.x = Math.PI / 2
-      wheel.add(rim)
-      car.add(wheel)
-      wheelGroups.push(wheel)
-      if (x > 0) frontWheelGroups.push(wheel)
+      spinGroup.add(tire)
+
+      const barrel = new THREE.Mesh(rimBarrelGeometry, carbonMaterial)
+      barrel.rotation.x = Math.PI / 2
+      spinGroup.add(barrel)
+
+      const rotor = new THREE.Mesh(rotorGeometry, rotorMaterial)
+      rotor.rotation.x = Math.PI / 2
+      rotor.position.z = -side * 0.03
+      spinGroup.add(rotor)
+
+      const hub = new THREE.Mesh(hubGeometry, alloyMaterial)
+      hub.rotation.x = Math.PI / 2
+      spinGroup.add(hub)
+
+      for (let s = 0; s < 5; s++) {
+        const spoke = new THREE.Mesh(spokeGeometry, alloyMaterial)
+        spoke.rotation.z = (s * Math.PI) / 5
+        spoke.position.z = side * 0.138
+        spinGroup.add(spoke)
+      }
+
+      // Motion-blur alloy ring that fades in with speed
+      const blurDisc = new THREE.Mesh(blurRingGeometry, wheelBlurMaterial)
+      blurDisc.position.z = side * 0.158
+      spinGroup.add(blurDisc)
+
+      wheelHousing.add(spinGroup)
+      car.add(wheelHousing)
+      wheelSpinGroups.push(spinGroup)
+      if (x > 0) frontSteerGroups.push(wheelHousing)
     }
   }
 
-  const headlightMaterial = new THREE.MeshStandardMaterial({
-    color: 0xcdfaff,
-    emissive: 0x72efff,
-    emissiveIntensity: 3,
-  })
-  const tailLightMaterial = new THREE.MeshStandardMaterial({
-    color: 0xff244d,
-    emissive: 0xff153e,
-    emissiveIntensity: 2,
-  })
-  for (const z of [-0.52, 0.52]) {
-    addBox(new THREE.BoxGeometry(0.08, 0.19, 0.28), headlightMaterial, [1.7, 0.66, z])
-    addBox(new THREE.BoxGeometry(0.08, 0.16, 0.24), tailLightMaterial, [-1.7, 0.66, z])
+  // Dual-tone emergency strobe lightbar
+  const beacon = new THREE.Group()
+  beacon.position.set(-0.08, 1.54, 0)
+  beacon.visible = false
+  const beaconBase = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.05, 0.72), carbonMaterial)
+  beacon.add(beaconBase)
+  const beaconRedMat = new THREE.MeshStandardMaterial({ color: 0xff2a5f, emissive: 0xff174b, emissiveIntensity: 4 })
+  const beaconBlueMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0ea5e9, emissiveIntensity: 4 })
+  const beaconRed = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.09, 0.3), beaconRedMat)
+  beaconRed.position.set(0, 0.05, -0.18)
+  const beaconBlue = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.09, 0.3), beaconBlueMat)
+  beaconBlue.position.set(0, 0.05, 0.18)
+  beacon.add(beaconRed, beaconBlue)
+  chassis.add(beacon)
+
+  // Velocity-reactive 3D motion-blur afterimages (4 layered ghosts)
+  const afterimageLayers: AfterimageLayer[] = [
+    createCarAfterimage([lowerBody, greenhouse], 0.28, 0.13),
+    createCarAfterimage([lowerBody, greenhouse], 0.62, 0.085),
+    createCarAfterimage([lowerBody, greenhouse], 1.02, 0.05),
+    createCarAfterimage([lowerBody, greenhouse], 1.48, 0.028),
+  ]
+  for (const layer of afterimageLayers) chassis.add(layer.group)
+
+  // Glowing game-style taillight & aero speed ribbons trailing behind the car
+  const speedTrails: SpeedTrailMesh[] = []
+  const trailConfigs = [
+    { x: -2.02, y: 0.72, z: -0.62, color: 0xff2a5f, w: 0.075 },
+    { x: -2.02, y: 0.72, z: 0.62, color: 0xff2a5f, w: 0.075 },
+    { x: -1.86, y: 1.12, z: -0.74, color: 0x00f0ff, w: 0.05 },
+    { x: -1.86, y: 1.12, z: 0.74, color: 0x00f0ff, w: 0.05 },
+  ]
+  for (const cfg of trailConfigs) {
+    const geom = new THREE.PlaneGeometry(1, cfg.w)
+    // Shift pivot to front edge so scaling X stretches cleanly backward behind the car
+    geom.translate(-0.5, 0, 0)
+    const mat = new THREE.MeshBasicMaterial({
+      color: cfg.color,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+    const mesh = new THREE.Mesh(geom, mat)
+    mesh.position.set(cfg.x, cfg.y, cfg.z)
+    mesh.rotation.x = -Math.PI / 2
+    chassis.add(mesh)
+    speedTrails.push({ mesh, material: mat, baseX: cfg.x })
   }
 
-  const beacon = new THREE.Mesh(
-    new THREE.BoxGeometry(0.56, 0.12, 0.26),
-    new THREE.MeshStandardMaterial({ color: 0xff2a5f, emissive: 0xff174b, emissiveIntensity: 3 }),
-  )
-  beacon.position.set(-0.1, 1.65, 0)
-  beacon.visible = false
-  car.add(beacon)
-
-  const motionBlurGroups = [
-    createCarAfterimage([body, cabin], 0.4, 0.08),
-    createCarAfterimage([body, cabin], 0.85, 0.04),
-  ]
-  for (const motionBlurGroup of motionBlurGroups) car.add(motionBlurGroup)
-
-  return { car, bodyMaterial, tailLightMaterial, beacon, wheelGroups, frontWheelGroups, motionBlurGroups }
+  return {
+    car,
+    chassis,
+    bodyMaterial,
+    tailLightMaterial,
+    underglowMaterial,
+    caliperMaterial,
+    wheelBlurMaterial,
+    beacon,
+    beaconRedMat,
+    beaconBlueMat,
+    wheelSpinGroups,
+    frontSteerGroups,
+    afterimageLayers,
+    speedTrails,
+  }
 }
 
 function createCarAfterimage(
   sourceMeshes: THREE.Mesh[],
-  offset: number,
-  opacity: number,
-): THREE.Group {
-  const afterimage = new THREE.Group()
-  afterimage.position.x = -offset
-  afterimage.visible = false
+  baseOffset: number,
+  baseOpacity: number,
+): AfterimageLayer {
+  const group = new THREE.Group()
+  group.position.x = -baseOffset
+  group.visible = false
+  const materials: THREE.MeshBasicMaterial[] = []
 
   for (const source of sourceMeshes) {
-    const silhouette = new THREE.Mesh(
-      source.geometry,
-      new THREE.MeshBasicMaterial({
-        color: 0x35dfff,
-        transparent: true,
-        opacity,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      }),
-    )
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0x2de2ff,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    })
+    materials.push(mat)
+    const silhouette = new THREE.Mesh(source.geometry, mat)
     silhouette.position.copy(source.position)
     silhouette.rotation.copy(source.rotation)
     silhouette.scale.copy(source.scale)
-    afterimage.add(silhouette)
+    group.add(silhouette)
   }
 
-  return afterimage
+  return { group, materials, baseOffset, baseOpacity }
 }
 
 function addCityBuildings(
@@ -669,7 +892,6 @@ function createRoadVisuals(scene: THREE.Scene, graph: Graph): RoadVisual[] {
       group.add(edge)
     }
 
-    // Center lane separator rail clearly dividing Express Lane and NPC Traffic Lane
     const dividerCurve = offsetRoadCurve(curve, 0, ROAD_SURFACE_Y + 0.025, segments)
     const divider = new THREE.Mesh(
       new THREE.TubeGeometry(dividerCurve, segments, 0.032, 6, false),
@@ -890,7 +1112,6 @@ function createTrafficVehicles(
       const to = toWorldPosition(graph.intersections, road.to)
       if (!from || !to) return []
 
-      // Dedicated lane separation: on any route road, NPCs strictly travel in the opposite lane
       const routeDir = routeRoadDirections.get(road.id)
       const direction: 1 | -1 = routeDir ? (routeDir === 1 ? -1 : 1) : (index % 2 === 0 ? 1 : -1)
       const curve = makeRoadCurve(from, to, road.id)
@@ -1058,8 +1279,6 @@ function buildRouteData(
     return { point, tangent, right }
   }
 
-  // Always prefer pulling off to the RIGHT (outer side of the Main Car's own Express Lane)
-  // so the Main Car never crosses the center divider or NPC lane.
   const lastSeg = segments[segments.length - 1]
   const bayBackDist = Math.min(2.6, lastSeg.length * 0.34)
   const baseBayS = THREE.MathUtils.clamp(1 - bayBackDist / lastSeg.length, 0.52, 0.84)
@@ -1408,6 +1627,7 @@ export function CityMap({
   emergencyMode,
   onRoadClick,
   onSVGClick,
+  onArrival,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const sceneRef = useRef<THREE.Scene | null>(null)
@@ -1418,12 +1638,19 @@ export function CityMap({
   const physicsWorldRef = useRef<CANNON.World | null>(null)
   const mainVehicleBodyRef = useRef<CANNON.Body | null>(null)
   const carRef = useRef<THREE.Group | null>(null)
+  const chassisRef = useRef<THREE.Group | null>(null)
   const bodyMaterialRef = useRef<THREE.MeshPhysicalMaterial | null>(null)
   const tailLightMaterialRef = useRef<THREE.MeshStandardMaterial | null>(null)
-  const beaconRef = useRef<THREE.Mesh | null>(null)
-  const wheelGroupsRef = useRef<THREE.Group[]>([])
-  const frontWheelGroupsRef = useRef<THREE.Group[]>([])
-  const motionBlurGroupsRef = useRef<THREE.Group[]>([])
+  const underglowMaterialRef = useRef<THREE.MeshBasicMaterial | null>(null)
+  const caliperMaterialRef = useRef<THREE.MeshStandardMaterial | null>(null)
+  const wheelBlurMaterialRef = useRef<THREE.MeshBasicMaterial | null>(null)
+  const beaconRef = useRef<THREE.Group | null>(null)
+  const beaconRedMatRef = useRef<THREE.MeshStandardMaterial | null>(null)
+  const beaconBlueMatRef = useRef<THREE.MeshStandardMaterial | null>(null)
+  const wheelSpinGroupsRef = useRef<THREE.Group[]>([])
+  const frontSteerGroupsRef = useRef<THREE.Group[]>([])
+  const afterimageLayersRef = useRef<AfterimageLayer[]>([])
+  const speedTrailsRef = useRef<SpeedTrailMesh[]>([])
   const roadVisualsRef = useRef<RoadVisual[]>([])
   const trafficVehiclesRef = useRef<TrafficVehicle[]>([])
   const buildingBoundsRef = useRef<BuildingBounds[]>([])
@@ -1434,18 +1661,20 @@ export function CityMap({
   const altRouteMeshRef = useRef<THREE.Mesh | null>(null)
   const pullOverBayMeshRef = useRef<THREE.Group | null>(null)
   const progressRef = useRef(0)
-  const mainSpeedFactorRef = useRef(1)
+  const mainSpeedFactorRef = useRef(0.1)
+  const arrivalNotifiedRef = useRef(false)
+  const arrivalTimerRef = useRef<number | null>(null)
   const previousVehiclePositionRef = useRef(new THREE.Vector3())
   const emergencyModeRef = useRef(emergencyMode)
   const raycasterRef = useRef(new THREE.Raycaster())
   const pointerRef = useRef(new THREE.Vector2())
-  const callbackRef = useRef({ onRoadClick, onSVGClick })
+  const callbackRef = useRef({ onRoadClick, onSVGClick, onArrival })
   const intersections = graph.intersections
   const roadsRef = useRef(graph.roads)
 
   useEffect(() => {
-    callbackRef.current = { onRoadClick, onSVGClick }
-  }, [onRoadClick, onSVGClick])
+    callbackRef.current = { onRoadClick, onSVGClick, onArrival }
+  }, [onRoadClick, onSVGClick, onArrival])
 
   useEffect(() => {
     roadsRef.current = graph.roads
@@ -1455,7 +1684,7 @@ export function CityMap({
     emergencyModeRef.current = emergencyMode
   }, [emergencyMode])
 
-  // Effect 1: Build core 3D city scene, buildings, trees, and main car
+  // Effect 1: Build core 3D city scene, buildings, trees, and realistic GT hero car
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
@@ -1477,13 +1706,13 @@ export function CityMap({
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5))
     renderer.outputColorSpace = THREE.SRGBColorSpace
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.15
+    renderer.toneMappingExposure = 1.18
     renderer.shadowMap.enabled = true
     renderer.shadowMap.type = THREE.PCFShadowMap
 
-    scene.add(new THREE.HemisphereLight(0xa6c8e8, 0x263344, 2.7))
-    scene.add(new THREE.AmbientLight(0x7898b8, 0.9))
-    const moonLight = new THREE.DirectionalLight(0xc5e7ff, 3.1)
+    scene.add(new THREE.HemisphereLight(0xb2d4f5, 0x263344, 2.8))
+    scene.add(new THREE.AmbientLight(0x7898b8, 0.95))
+    const moonLight = new THREE.DirectionalLight(0xcbeaff, 3.2)
     moonLight.position.set(-18, 32, 16)
     moonLight.castShadow = true
     moonLight.shadow.mapSize.set(2048, 2048)
@@ -1557,11 +1786,11 @@ export function CityMap({
     buildingBoundsRef.current = buildingBounds
     addStreetTrees(scene, roadSamples, buildingBounds)
 
-    const { car, bodyMaterial, tailLightMaterial, beacon, wheelGroups, frontWheelGroups, motionBlurGroups } = createCar()
-    car.scale.setScalar(MAIN_CAR_SCALE)
-    car.visible = false
-    car.castShadow = true
-    scene.add(car)
+    const carRig = createCar()
+    carRig.car.scale.setScalar(MAIN_CAR_SCALE)
+    carRig.car.visible = false
+    carRig.car.castShadow = true
+    scene.add(carRig.car)
 
     const physicsWorld = createPhysicsWorld()
     const composer = new EffectComposer(renderer)
@@ -1575,13 +1804,20 @@ export function CityMap({
     composerRef.current = composer
     blurPassRef.current = blurPass
     physicsWorldRef.current = physicsWorld
-    carRef.current = car
-    bodyMaterialRef.current = bodyMaterial
-    tailLightMaterialRef.current = tailLightMaterial
-    beaconRef.current = beacon
-    wheelGroupsRef.current = wheelGroups
-    frontWheelGroupsRef.current = frontWheelGroups
-    motionBlurGroupsRef.current = motionBlurGroups
+    carRef.current = carRig.car
+    chassisRef.current = carRig.chassis
+    bodyMaterialRef.current = carRig.bodyMaterial
+    tailLightMaterialRef.current = carRig.tailLightMaterial
+    underglowMaterialRef.current = carRig.underglowMaterial
+    caliperMaterialRef.current = carRig.caliperMaterial
+    wheelBlurMaterialRef.current = carRig.wheelBlurMaterial
+    beaconRef.current = carRig.beacon
+    beaconRedMatRef.current = carRig.beaconRedMat
+    beaconBlueMatRef.current = carRig.beaconBlueMat
+    wheelSpinGroupsRef.current = carRig.wheelSpinGroups
+    frontSteerGroupsRef.current = carRig.frontSteerGroups
+    afterimageLayersRef.current = carRig.afterimageLayers
+    speedTrailsRef.current = carRig.speedTrails
     routeKeyRef.current = ''
 
     const resize = () => {
@@ -1598,6 +1834,10 @@ export function CityMap({
 
     return () => {
       window.removeEventListener('resize', resize)
+      if (arrivalTimerRef.current !== null) {
+        window.clearTimeout(arrivalTimerRef.current)
+        arrivalTimerRef.current = null
+      }
       composer.dispose()
       renderer.dispose()
       disposeObjectResources(scene)
@@ -1609,6 +1849,7 @@ export function CityMap({
       physicsWorldRef.current = null
       mainVehicleBodyRef.current = null
       carRef.current = null
+      chassisRef.current = null
       routeMeshRef.current = null
       altRouteMeshRef.current = null
       pullOverBayMeshRef.current = null
@@ -1618,6 +1859,8 @@ export function CityMap({
       trafficVehiclesRef.current = []
       buildingBoundsRef.current = []
       roadSamplesRef.current = []
+      afterimageLayersRef.current = []
+      speedTrailsRef.current = []
     }
   }, [intersections])
 
@@ -1688,14 +1931,19 @@ export function CityMap({
     routeDataRef.current = routeData
 
     if (routeData) {
-      // Ensure every NPC car on any route road runs strictly in the separate opposite lane
       alignTrafficToDedicatedLanes(trafficVehiclesRef.current, routeData.roadDirections)
     }
 
     if (routeChanged) {
       routeKeyRef.current = nextRouteKey
       progressRef.current = 0
-      mainSpeedFactorRef.current = 1
+      // Launch smoothly from rest so acceleration & motion blur ramp up cleanly
+      mainSpeedFactorRef.current = 0.08
+      arrivalNotifiedRef.current = false
+      if (arrivalTimerRef.current !== null) {
+        window.clearTimeout(arrivalTimerRef.current)
+        arrivalTimerRef.current = null
+      }
       if (mainVehicleBodyRef.current) {
         world.removeBody(mainVehicleBodyRef.current)
         mainVehicleBodyRef.current = null
@@ -1751,7 +1999,7 @@ export function CityMap({
     }
   }, [graph, path, edges, altPath, altEdges])
 
-  // Effect 5: Update road, route, and car colors on mode/selection changes
+  // Effect 5: Update road, route, and hero car palette on mode/selection changes
   useEffect(() => {
     const scene = sceneRef.current
     if (!scene) return
@@ -1787,10 +2035,22 @@ export function CityMap({
       car.visible = path.length > 1
       const bodyMaterial = bodyMaterialRef.current
       if (bodyMaterial) {
-        bodyMaterial.color.setHex(emergencyMode ? 0xe52b50 : 0x12b8cf)
-        bodyMaterial.emissive.setHex(emergencyMode ? 0x5b0d1e : 0x06404a)
+        bodyMaterial.color.setHex(emergencyMode ? 0xe52b50 : 0x0ea5c6)
+        bodyMaterial.emissive.setHex(emergencyMode ? 0x5b0d1e : 0x052834)
+      }
+      if (underglowMaterialRef.current) {
+        underglowMaterialRef.current.color.setHex(emergencyMode ? 0xff2a5f : 0x00f0ff)
+      }
+      if (caliperMaterialRef.current) {
+        caliperMaterialRef.current.color.setHex(emergencyMode ? 0xff2a5f : 0x00e5ff)
+        caliperMaterialRef.current.emissive.setHex(emergencyMode ? 0xc8103c : 0x00a8c6)
       }
       if (beaconRef.current) beaconRef.current.visible = emergencyMode
+      for (const layer of afterimageLayersRef.current) {
+        for (const mat of layer.materials) {
+          mat.color.setHex(emergencyMode ? 0xff3b6b : 0x2de2ff)
+        }
+      }
     }
 
     const routeMaterial = routeMeshRef.current?.material
@@ -1800,7 +2060,7 @@ export function CityMap({
     }
   }, [graph.roads, path, edges, altEdges, selectedRoadId, emergencyMode])
 
-  // Effect 6: Main animation loop — fast Express Lane driving, deadlock-free NPC lane AI, building-safe drone camera
+  // Effect 6: Main animation loop — racing-game motion blur, realistic car suspension, curbside arrival trigger
   useEffect(() => {
     let frameId = 0
     let lastTime = 0
@@ -1814,20 +2074,25 @@ export function CityMap({
     const side = new THREE.Vector3()
     const nextDirection = new THREE.Vector3()
     const cameraDirection = new THREE.Vector3(1, 0, 0)
-    const cameraHeight = new THREE.Vector3(0, 4.2, 0)
+    const cameraHeight = new THREE.Vector3(0, 4.15, 0)
     const lookHeight = new THREE.Vector3(0, 0.85, 0)
     const mainPos = new THREE.Vector3()
+    const projectedCar = new THREE.Vector3()
     const trafficForward = new THREE.Vector3()
     const trafficRight = new THREE.Vector3()
     const otherForward = new THREE.Vector3()
     let physicsAccumulator = 0
     let hasCameraDirection = false
+    let smoothedSpeedNorm = 0
+    let smoothedRoll = 0
+    let smoothedPitch = 0
 
     const animate = (time: number) => {
       const delta = lastTime ? Math.min((time - lastTime) / 1000, 0.05) : 0
       lastTime = time
 
       const carObject = carRef.current
+      const chassisObject = chassisRef.current
       const activeCamera = cameraRef.current
       const activeBlurPass = blurPassRef.current
       const activeComposer = composerRef.current
@@ -1842,21 +2107,21 @@ export function CityMap({
 
       if (routeData && carObject && activeCamera && activeComposer) {
         const { curve: routeCurve, totalLength } = routeData
-        // Faster express speed (scales smoothly with VEHICLE_SPEED_MULTIPLIER = 2.25)
         const routeDuration = Math.max(7.2, totalLength * 0.36) / VEHICLE_SPEED_MULTIPLIER
         const currentProgress = progressRef.current
 
-        // Main car has dedicated express-lane right-of-way: only slows smoothly for final bay entry
         let targetSpeedFactor = isEmergency ? 1.25 : 1.0
         const remainingDist = (1 - currentProgress) * totalLength
         if (currentProgress >= 0.999) {
           targetSpeedFactor = 0
-        } else if (remainingDist < 4.0) {
-          targetSpeedFactor = Math.min(targetSpeedFactor, THREE.MathUtils.clamp(remainingDist / 4.0, 0.22, 1))
+        } else if (remainingDist < 4.4) {
+          targetSpeedFactor = Math.min(targetSpeedFactor, THREE.MathUtils.clamp(remainingDist / 4.4, 0.2, 1))
         }
 
-        const speedEaseRate = targetSpeedFactor < mainSpeedFactorRef.current ? 8.5 : 5.5
-        mainSpeedFactorRef.current += (targetSpeedFactor - mainSpeedFactorRef.current) * (1 - Math.exp(-delta * speedEaseRate))
+        const prevSpeedFactor = mainSpeedFactorRef.current
+        const speedEaseRate = targetSpeedFactor < prevSpeedFactor ? 6.5 : 3.2
+        mainSpeedFactorRef.current += (targetSpeedFactor - prevSpeedFactor) * (1 - Math.exp(-delta * speedEaseRate))
+        const accelDelta = mainSpeedFactorRef.current - prevSpeedFactor
 
         if (progressRef.current < 1) {
           const step = (delta / routeDuration) * mainSpeedFactorRef.current
@@ -1866,6 +2131,16 @@ export function CityMap({
         const progress = progressRef.current
         mainParked = progress >= 0.999
         mainActiveOnRoad = !mainParked
+
+        // Fire arrival callback cleanly once the car settles into the curbside bay
+        if (mainParked && !arrivalNotifiedRef.current) {
+          arrivalNotifiedRef.current = true
+          if (arrivalTimerRef.current !== null) window.clearTimeout(arrivalTimerRef.current)
+          arrivalTimerRef.current = window.setTimeout(() => {
+            arrivalTimerRef.current = null
+            callbackRef.current.onArrival?.()
+          }, 900)
+        }
 
         const position = mainParked ? routeData.pullOverBay.center : routeCurve.getPointAt(progress)
         if (mainParked) {
@@ -1905,8 +2180,9 @@ export function CityMap({
         carObject.rotation.y = desiredYaw
         mainPos.set(position.x, ROAD_SURFACE_Y, position.z)
 
+        let steeringAngle = 0
         if (mainParked) {
-          for (const wheel of frontWheelGroupsRef.current) {
+          for (const wheel of frontSteerGroupsRef.current) {
             wheel.rotation.y += (0 - wheel.rotation.y) * (1 - Math.exp(-delta * 6))
           }
         } else {
@@ -1917,8 +2193,8 @@ export function CityMap({
             Math.sin(nextYaw - desiredYaw),
             Math.cos(nextYaw - desiredYaw),
           )
-          const steeringAngle = THREE.MathUtils.clamp(steeringDelta * 1.8, -0.5, 0.5)
-          for (const wheel of frontWheelGroupsRef.current) wheel.rotation.y = steeringAngle
+          steeringAngle = THREE.MathUtils.clamp(steeringDelta * 1.8, -0.5, 0.5)
+          for (const wheel of frontSteerGroupsRef.current) wheel.rotation.y = steeringAngle
         }
 
         const distanceTravelled = Math.hypot(
@@ -1927,15 +2203,53 @@ export function CityMap({
         )
         previousVehiclePositionRef.current.set(position.x, ROAD_SURFACE_Y, position.z)
 
-        const wheelRotation = distanceTravelled / 0.36
-        for (const wheel of wheelGroupsRef.current) wheel.rotation.z += wheelRotation
+        const instantSpeed = delta > 1e-4 ? distanceTravelled / delta : 0
+        const rawSpeedNorm = mainParked ? 0 : THREE.MathUtils.clamp(instantSpeed / 6.5, 0, 1.35)
+        smoothedSpeedNorm += (rawSpeedNorm - smoothedSpeedNorm) * (1 - Math.exp(-delta * 6.0))
 
-        const isMoving = distanceTravelled > 0.002 && !mainParked
-        for (const motionBlurGroup of motionBlurGroupsRef.current) {
-          motionBlurGroup.visible = isMoving
+        // Spin wheels & fade in wheel motion-blur rings
+        const wheelRotation = distanceTravelled / 0.39
+        for (const spinGroup of wheelSpinGroupsRef.current) spinGroup.rotation.z += wheelRotation
+        if (wheelBlurMaterialRef.current) {
+          wheelBlurMaterialRef.current.opacity = THREE.MathUtils.clamp((smoothedSpeedNorm - 0.18) * 0.52, 0, 0.45)
         }
+
+        // Realistic chassis suspension body roll into turns + squat/dive on accel/braking
+        if (chassisObject) {
+          const targetRoll = mainParked ? 0 : THREE.MathUtils.clamp(-steeringAngle * smoothedSpeedNorm * 0.14, -0.08, 0.08)
+          const targetPitch = mainParked ? 0 : THREE.MathUtils.clamp(accelDelta * 1.6, -0.05, 0.05)
+          smoothedRoll += (targetRoll - smoothedRoll) * (1 - Math.exp(-delta * 8))
+          smoothedPitch += (targetPitch - smoothedPitch) * (1 - Math.exp(-delta * 8))
+          chassisObject.rotation.x = smoothedRoll
+          chassisObject.rotation.z = smoothedPitch
+        }
+
+        // Emergency red/blue strobe flash
+        if (isEmergency && beaconRedMatRef.current && beaconBlueMatRef.current) {
+          const flash = Math.sin(time * 0.022) > 0
+          beaconRedMatRef.current.emissiveIntensity = flash ? 5.2 : 0.4
+          beaconBlueMatRef.current.emissiveIntensity = flash ? 0.4 : 5.2
+        }
+
+        // Velocity-reactive 3D motion-blur afterimages & glowing light streaks
+        const blurFactor = THREE.MathUtils.clamp((smoothedSpeedNorm - 0.12) / 0.9, 0, 1.25)
+        for (const layer of afterimageLayersRef.current) {
+          layer.group.visible = blurFactor > 0.04
+          layer.group.position.x = -layer.baseOffset * (0.65 + blurFactor * 0.95)
+          const opacity = layer.baseOpacity * blurFactor
+          for (const mat of layer.materials) {
+            mat.opacity = opacity
+          }
+        }
+
+        for (const trail of speedTrailsRef.current) {
+          trail.mesh.visible = blurFactor > 0.06
+          trail.mesh.scale.x = 0.25 + blurFactor * 2.4
+          trail.material.opacity = THREE.MathUtils.clamp(blurFactor * 0.42, 0, 0.5)
+        }
+
         if (tailLightMaterialRef.current) {
-          tailLightMaterialRef.current.emissiveIntensity = mainParked || mainSpeedFactorRef.current < 0.45 ? 3.4 : 1.8
+          tailLightMaterialRef.current.emissiveIntensity = mainParked || mainSpeedFactorRef.current < 0.45 ? 4.0 : 2.0
         }
 
         if (!hasCameraDirection) {
@@ -1951,46 +2265,63 @@ export function CityMap({
         if (mainParked) {
           desiredPosition
             .copy(mainPos)
-            .addScaledVector(cameraDirection, -6.8)
+            .addScaledVector(cameraDirection, -6.4)
             .addScaledVector(side, -routeData.pullOverBay.side * 2.4)
             .add(cameraHeight)
-          desiredPosition.y += 0.9
-          desiredLookAt.copy(mainPos).addScaledVector(cameraDirection, 1.2).add(lookHeight)
+          desiredPosition.y += 0.8
+          desiredLookAt.copy(mainPos).addScaledVector(cameraDirection, 1.1).add(lookHeight)
         } else {
           desiredPosition
             .copy(mainPos)
-            .addScaledVector(cameraDirection, -8.2)
-            .addScaledVector(side, 0.75)
+            .addScaledVector(cameraDirection, -7.8 - blurFactor * 0.9)
+            .addScaledVector(side, 0.7)
             .add(cameraHeight)
           desiredLookAt.copy(mainPos).addScaledVector(cameraDirection, 7.8).add(lookHeight)
         }
 
         resolveDroneCameraPosition(cameraAnchor, desiredPosition, buildings, resolvedPosition, cameraScratch)
 
-        const cameraEase = 1 - Math.exp(-delta * 3.0)
+        const cameraEase = 1 - Math.exp(-delta * 3.1)
         activeCamera.position.lerp(resolvedPosition, cameraEase)
         enforceCameraOutsideBuildings(cameraAnchor, activeCamera.position, buildings)
         cameraTarget.lerp(desiredLookAt, cameraEase)
         activeCamera.lookAt(cameraTarget)
 
+        // Dynamic racing-game FOV widens smoothly with speed
+        const targetFov = mainParked ? 52 : 54 + blurFactor * (isEmergency ? 11.5 : 8.5)
+        if (Math.abs(activeCamera.fov - targetFov) > 0.02) {
+          activeCamera.fov += (targetFov - activeCamera.fov) * (1 - Math.exp(-delta * 4.5))
+          activeCamera.updateProjectionMatrix()
+        }
+
+        // Update radial speed-blur shader centered on the hero car's screen-space coordinates
         if (activeBlurPass) {
-          activeBlurPass.uniforms['uStrength'].value = isMoving ? 0.0026 : 0
+          projectedCar.copy(mainPos).add(lookHeight).project(activeCamera)
+          const centerUniform = activeBlurPass.uniforms['uCenter'].value as THREE.Vector2
+          centerUniform.set(
+            THREE.MathUtils.clamp(projectedCar.x * 0.5 + 0.5, 0.25, 0.75),
+            THREE.MathUtils.clamp(projectedCar.y * 0.5 + 0.5, 0.25, 0.75),
+          )
+          activeBlurPass.uniforms['uStrength'].value = mainParked ? 0 : blurFactor * (isEmergency ? 0.026 : 0.019)
+          activeBlurPass.uniforms['uChromatic'].value = mainParked ? 0 : blurFactor * (isEmergency ? 0.0052 : 0.0034)
         }
       } else if (activeCamera && activeComposer) {
         if (carRef.current) carRef.current.visible = false
-        for (const motionBlurGroup of motionBlurGroupsRef.current) {
-          motionBlurGroup.visible = false
-        }
+        for (const layer of afterimageLayersRef.current) layer.group.visible = false
+        for (const trail of speedTrailsRef.current) trail.mesh.visible = false
         desiredPosition.set(0, 24, 34)
         desiredLookAt.set(0, 0, 0)
         const cameraEase = 1 - Math.exp(-delta * 2.2)
         activeCamera.position.lerp(desiredPosition, cameraEase)
         cameraTarget.lerp(desiredLookAt, cameraEase)
         activeCamera.lookAt(cameraTarget)
-        if (activeBlurPass) activeBlurPass.uniforms['uStrength'].value = 0
+        if (activeBlurPass) {
+          activeBlurPass.uniforms['uStrength'].value = 0
+          activeBlurPass.uniforms['uChromatic'].value = 0
+        }
       }
 
-      // Update NPC traffic in their dedicated separate lane (never blocking the Main Car)
+      // Update NPC traffic in their dedicated separate lane
       const routeRoadDirs = routeData?.roadDirections
       for (let i = 0; i < trafficVehicles.length; i++) {
         const vehicle = trafficVehicles[i]
@@ -2043,13 +2374,11 @@ export function CityMap({
         let targetLaneOffset = vehicle.laneOffset
         const isOnRouteRoad = Boolean(routeRoadDirs?.has(vehicle.roadId))
 
-        // At crossing intersections, NPCs yield strictly BEFORE entering the junction (never inside it)
         if (mainActiveOnRoad) {
           const endJunction = vehicle.direction === 1 ? vehicle.toPos : vehicle.fromPos
           const mainDistToJunction = Math.hypot(mainPos.x - endJunction.x, mainPos.z - endJunction.z)
           const mainDistToNpc = Math.hypot(mainPos.x - currentPose.position.x, mainPos.z - currentPose.position.z)
 
-          // Wait behind the stop line (phase 0.68..0.80) if main car is approaching this junction
           if (!isOnRouteRoad && vehicle.phase >= 0.66 && vehicle.phase <= 0.8 && mainDistToJunction < 7.8) {
             targetSpeed = 0
           } else if (!isOnRouteRoad && mainDistToNpc < 4.6) {
@@ -2058,7 +2387,6 @@ export function CityMap({
             const forwardProj = dx * trafficForward.x + dz * trafficForward.z
             const lateralProj = Math.abs(dx * trafficRight.x + dz * trafficRight.z)
             const headingDot = mainDirection.x * trafficForward.x + mainDirection.z * trafficForward.z
-            // Only brake if main car is directly crossing in front of this NPC (and not behind it)
             if (forwardProj > 0.4 && forwardProj < 4.2 && lateralProj < 1.35 && Math.abs(headingDot) < 0.72) {
               targetSpeed = 0
             }
@@ -2069,7 +2397,6 @@ export function CityMap({
           }
         }
 
-        // Safe spacing & deadlock-free yielding against other NPC cars
         for (let j = 0; j < trafficVehicles.length; j++) {
           if (i === j || trafficVehicles[j].waitingToRespawn) continue
           const other = trafficVehicles[j]
@@ -2094,7 +2421,6 @@ export function CityMap({
           }
         }
 
-        // Anti-deadlock failsafe: an NPC never freezes permanently
         if (targetSpeed < 0.005) {
           vehicle.stuckTimer += delta
           if (vehicle.stuckTimer > 1.6) {

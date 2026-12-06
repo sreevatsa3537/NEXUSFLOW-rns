@@ -1,9 +1,14 @@
 import { useState, useCallback, useEffect } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
+import { Navigation } from 'lucide-react'
 import { CityMap } from './sim/CityMap'
 import { TopBar } from './sim/TopBar'
 import { RightPanel } from './sim/RightPanel'
 import { RoadPopover } from './sim/RoadPopover'
 import { BottomLegend } from './sim/BottomLegend'
+import { RouteDialog } from './landing/RouteDialog'
+import { StarBorder } from './ui/StarBorder'
+import { ShinyText } from './ui/ShinyText'
 import { buildCityGraph, applyScenario, type ScenarioKey } from '../engine/presets'
 import { dijkstra, findAlternativePath, type PathResult } from '../engine/dijkstra'
 import { getTravelTimeSeconds, type Graph, type Road } from '../engine/graph'
@@ -18,8 +23,13 @@ export function SimulationScreen({ onBack, initialStart, initialDestination }: S
   const [graph, setGraph] = useState<Graph>(() => buildCityGraph())
   const [useDistance, setUseDistance] = useState(false)
   const [emergencyMode, setEmergencyMode] = useState(false)
-  const [start] = useState(initialStart)
-  const [dest] = useState(initialDestination)
+  const [start, setStart] = useState(initialStart)
+  const [dest, setDest] = useState(initialDestination)
+
+  // Arrival & next-stop planner state
+  const [hasArrived, setHasArrived] = useState(false)
+  const [nextStopOpen, setNextStopOpen] = useState(false)
+  const [pendingRoute, setPendingRoute] = useState<{ start: string; destination: string } | null>(null)
 
   // Path computation
   const [pathEdges, setPathEdges] = useState<Road[]>([])
@@ -74,7 +84,6 @@ export function SimulationScreen({ onBack, initialStart, initialDestination }: S
     setDisconnected(false)
   }, [graph, start, dest, useDistance])
 
-  // Compute routes on mount and when deps change
   useEffect(() => { recomputeRoute() }, [recomputeRoute])
 
   // Scenario handler
@@ -102,6 +111,27 @@ export function SimulationScreen({ onBack, initialStart, initialDestination }: S
     setGraph({ ...graph, roads: [...graph.roads] })
     recomputeRoute()
   }, [graph, recomputeRoute])
+
+  const handleArrival = useCallback(() => {
+    setHasArrived(true)
+    setNextStopOpen(true)
+  }, [])
+
+  const handleNextStopSubmit = useCallback((nextStart: string, nextDestination: string) => {
+    setPendingRoute({ start: nextStart, destination: nextDestination })
+  }, [])
+
+  const handleNextStopTransitionComplete = useCallback(() => {
+    setNextStopOpen(false)
+    if (pendingRoute) {
+      setHasArrived(false)
+      setStart(pendingRoute.start)
+      setDest(pendingRoute.destination)
+      setPendingRoute(null)
+    }
+  }, [pendingRoute])
+
+  const arrivedLocationName = graph.intersections.get(dest)?.name
 
   return (
     <div className="relative w-full h-screen overflow-hidden">
@@ -135,10 +165,52 @@ export function SimulationScreen({ onBack, initialStart, initialDestination }: S
         emergencyMode={emergencyMode}
         onRoadClick={handleRoadClick}
         onSVGClick={handleSVGClick}
+        onArrival={handleArrival}
       />
-      <BottomLegend
-        visible
-      />
+      <BottomLegend visible />
+
+      {/* Reopen button when user chose "Stay Parked" */}
+      <AnimatePresence>
+        {hasArrived && !nextStopOpen && (
+          <motion.div
+            initial={{ opacity: 0, y: 20, scale: 0.94 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.94 }}
+            transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
+            className="fixed right-4 bottom-5 z-50"
+          >
+            <StarBorder
+              onClick={() => setNextStopOpen(true)}
+              color="#00F0FF"
+              speed="4s"
+              innerClassName="h-11 px-5 py-0"
+            >
+              <Navigation className="size-4 text-cyan-300" />
+              <ShinyText
+                text="NEXT DESTINATION"
+                speed={3.2}
+                className="font-mono text-xs font-semibold tracking-[0.16em]"
+              />
+            </StarBorder>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Post-arrival "Where to next?" dialog that dissolves into air particles */}
+      <AnimatePresence>
+        {nextStopOpen && (
+          <RouteDialog
+            key={`next-${dest}`}
+            mode="next-stop"
+            initialStart={dest}
+            arrivedLocationName={arrivedLocationName}
+            onSubmit={handleNextStopSubmit}
+            onTransitionComplete={handleNextStopTransitionComplete}
+            onCancel={() => setNextStopOpen(false)}
+          />
+        )}
+      </AnimatePresence>
+
       {selectedRoad && popoverPos && (
         <RoadPopover
           road={selectedRoad}
