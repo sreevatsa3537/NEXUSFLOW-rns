@@ -32,7 +32,7 @@ export const TRAFFIC_MULT: Record<TrafficLevel, number> = {
 }
 
 export const DEFAULT_SPEED_KMH = 40
-export const VEHICLE_SPEED_MULTIPLIER = 1.5
+export const VEHICLE_SPEED_MULTIPLIER = 2.25
 export const VEHICLE_SPEED_KMH = DEFAULT_SPEED_KMH * VEHICLE_SPEED_MULTIPLIER
 
 export function getTravelTimeSeconds(road: Road): number {

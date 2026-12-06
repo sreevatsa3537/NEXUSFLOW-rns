@@ -38,6 +38,8 @@ interface TrafficVehicle {
   object: THREE.Group
   body: CANNON.Body
   roadId: string
+  fromPos: THREE.Vector3
+  toPos: THREE.Vector3
   curve: THREE.Curve<THREE.Vector3>
   curveLength: number
   phase: number
@@ -48,6 +50,7 @@ interface TrafficVehicle {
   currentLaneOffset: number
   yaw: number
   waitingToRespawn: boolean
+  stuckTimer: number
 }
 
 interface PullOverBay {
@@ -63,19 +66,21 @@ interface RouteData {
   curve: THREE.CatmullRomCurve3
   totalLength: number
   pullOverBay: PullOverBay
+  roadDirections: Map<string, 1 | -1>
 }
 
 const WORLD_SCALE = 0.55
-const ROAD_WIDTH = 2.8
-const LANE_OFFSET = 0.68
+const ROAD_WIDTH = 3.2
+const MAIN_LANE_OFFSET = 0.82
+const NPC_LANE_OFFSET = 0.82
 const ROAD_SURFACE_Y = 0.035
 const MAIN_CAR_SCALE = 0.62
 const MAIN_CAR_COLLIDER = new CANNON.Vec3(0.84, 0.25, 0.44)
 const TRAFFIC_CAR_COLLIDER = new CANNON.Vec3(0.52, 0.22, 0.28)
 const PHYSICS_UP = new CANNON.Vec3(0, 1, 0)
 const PHYSICS_STEP = 1 / 60
-const CAMERA_BUILDING_MARGIN = 0.85
-const PULL_OVER_LATERAL = ROAD_WIDTH / 2 + 0.92
+const CAMERA_BUILDING_MARGIN = 0.9
+const PULL_OVER_LATERAL = ROAD_WIDTH / 2 + 0.95
 
 const BUILDING_LOTS = [
   { x: 8, y: 29, w: 6, d: 5, floors: 15 },
@@ -413,7 +418,6 @@ function addCityBuildings(
     let x = (lot.x - 50) * WORLD_SCALE
     let z = (lot.y - 50) * WORLD_SCALE
 
-    // Nudge building clear of widened curved roads if necessary
     for (let attempt = 0; attempt < 5; attempt++) {
       const hitPoint = overlapsAnyRoad(x, z, podiumHalfW, podiumHalfD)
       if (!hitPoint) break
@@ -555,7 +559,7 @@ function addStreetTrees(
   buildings: BuildingBounds[],
 ) {
   const treeSpots: Array<{ x: number; z: number }> = []
-  const roadMarginSq = (ROAD_WIDTH * 0.5 + 1.35) ** 2
+  const roadMarginSq = (ROAD_WIDTH * 0.5 + 1.45) ** 2
 
   for (let x = -26; x <= 26; x += 4.5) {
     for (let z = -26; z <= 26; z += 4.5) {
@@ -626,12 +630,18 @@ function addStreetTrees(
 function createRoadVisuals(scene: THREE.Scene, graph: Graph): RoadVisual[] {
   const visuals: RoadVisual[] = []
   const roadBodyMaterial = new THREE.MeshStandardMaterial({
-    color: 0x222b35,
+    color: 0x1f2833,
     roughness: 0.9,
     metalness: 0.08,
     side: THREE.DoubleSide,
   })
   const edgeMaterial = new THREE.MeshStandardMaterial({ color: 0xa2b4c0, roughness: 0.72, metalness: 0.18 })
+  const dividerMaterial = new THREE.MeshStandardMaterial({
+    color: 0x475569,
+    emissive: 0x1e293b,
+    emissiveIntensity: 0.35,
+    roughness: 0.6,
+  })
 
   for (const road of graph.roads) {
     const from = toWorldPosition(graph.intersections, road.from)
@@ -653,20 +663,33 @@ function createRoadVisuals(scene: THREE.Scene, graph: Graph): RoadVisual[] {
     for (const side of [-1, 1]) {
       const curbCurve = offsetRoadCurve(curve, side * (ROAD_WIDTH / 2 - 0.06), 0.085, segments)
       const edge = new THREE.Mesh(
-        new THREE.TubeGeometry(curbCurve, segments, 0.045, 6, false),
+        new THREE.TubeGeometry(curbCurve, segments, 0.048, 6, false),
         edgeMaterial,
       )
       group.add(edge)
     }
 
-    const flowLine = new THREE.Mesh(
-      new THREE.TubeGeometry(curve, segments, 0.03, 6, false),
-      new THREE.MeshStandardMaterial({ color: TRAFFIC_COLORS[road.trafficLevel], emissive: TRAFFIC_COLORS[road.trafficLevel], emissiveIntensity: 0.3 }),
+    // Center lane separator rail clearly dividing Express Lane and NPC Traffic Lane
+    const dividerCurve = offsetRoadCurve(curve, 0, ROAD_SURFACE_Y + 0.025, segments)
+    const divider = new THREE.Mesh(
+      new THREE.TubeGeometry(dividerCurve, segments, 0.032, 6, false),
+      dividerMaterial,
     )
+    group.add(divider)
+
+    const flowLine = new THREE.Mesh(
+      new THREE.TubeGeometry(curve, segments, 0.032, 6, false),
+      new THREE.MeshStandardMaterial({
+        color: TRAFFIC_COLORS[road.trafficLevel],
+        emissive: TRAFFIC_COLORS[road.trafficLevel],
+        emissiveIntensity: 0.32,
+      }),
+    )
+    flowLine.position.y = 0.03
     group.add(flowLine)
 
     const hitArea = new THREE.Mesh(
-      createRibbonGeometry(curve, ROAD_WIDTH * 1.35, segments),
+      createRibbonGeometry(curve, ROAD_WIDTH * 1.3, segments),
       new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, colorWrite: false, side: THREE.DoubleSide }),
     )
     hitArea.position.y = 0.12
@@ -696,7 +719,7 @@ function createPullOverBayMesh(bay: PullOverBay, emergencyMode: boolean): THREE.
   const accentColor = emergencyMode ? 0xff315f : 0x00e9ff
 
   const asphalt = new THREE.Mesh(
-    new THREE.BoxGeometry(3.8, 0.035, 1.85),
+    new THREE.BoxGeometry(3.8, 0.035, 1.9),
     new THREE.MeshStandardMaterial({ color: 0x1c2530, roughness: 0.88, metalness: 0.1 }),
   )
   asphalt.position.set(0, ROAD_SURFACE_Y - 0.005, 0)
@@ -711,23 +734,21 @@ function createPullOverBayMesh(bay: PullOverBay, emergencyMode: boolean): THREE.
   })
   const outerSide = bay.side
 
-  // Outer bay border and front/rear stop bars
   const outerLine = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.025, 0.07), lineMaterial)
-  outerLine.position.set(0, ROAD_SURFACE_Y + 0.02, outerSide * 0.82)
+  outerLine.position.set(0, ROAD_SURFACE_Y + 0.02, outerSide * 0.84)
   group.add(outerLine)
 
   for (const endX of [-1.7, 1.7]) {
-    const endBar = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.025, 1.65), lineMaterial)
+    const endBar = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.025, 1.7), lineMaterial)
     endBar.position.set(endX, ROAD_SURFACE_Y + 0.02, 0)
     group.add(endBar)
   }
 
-  // Glowing curbside stop marker post on outer edge
   const post = new THREE.Mesh(
     new THREE.CylinderGeometry(0.05, 0.06, 0.9, 10),
     new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.7, roughness: 0.3 }),
   )
-  post.position.set(1.55, 0.45, outerSide * 0.95)
+  post.position.set(1.55, 0.45, outerSide * 0.98)
   post.castShadow = true
   group.add(post)
 
@@ -735,7 +756,7 @@ function createPullOverBayMesh(bay: PullOverBay, emergencyMode: boolean): THREE.
     new THREE.BoxGeometry(0.28, 0.22, 0.1),
     lineMaterial,
   )
-  beaconCap.position.set(1.55, 0.95, outerSide * 0.95)
+  beaconCap.position.set(1.55, 0.95, outerSide * 0.98)
   group.add(beaconCap)
 
   group.position.set(bay.center.x, 0, bay.center.z)
@@ -855,7 +876,11 @@ function getTrafficPose(
   return { position, tangent, yaw }
 }
 
-function createTrafficVehicles(graph: Graph, world: CANNON.World): TrafficVehicle[] {
+function createTrafficVehicles(
+  graph: Graph,
+  world: CANNON.World,
+  routeRoadDirections: ReadonlyMap<string, 1 | -1>,
+): TrafficVehicle[] {
   return graph.roads
     .filter(road => road.trafficLevel !== 'closed')
     .filter((_, index) => index % 2 === 0)
@@ -864,21 +889,26 @@ function createTrafficVehicles(graph: Graph, world: CANNON.World): TrafficVehicl
       const from = toWorldPosition(graph.intersections, road.from)
       const to = toWorldPosition(graph.intersections, road.to)
       if (!from || !to) return []
-      const direction: 1 | -1 = index % 2 === 0 ? 1 : -1
+
+      // Dedicated lane separation: on any route road, NPCs strictly travel in the opposite lane
+      const routeDir = routeRoadDirections.get(road.id)
+      const direction: 1 | -1 = routeDir ? (routeDir === 1 ? -1 : 1) : (index % 2 === 0 ? 1 : -1)
       const curve = makeRoadCurve(from, to, road.id)
       const curveLength = Math.max(1, curve.getLength())
-      const phase = 0.16 + ((index * 0.23) % 0.68)
-      const laneOffset = LANE_OFFSET
+      const phase = 0.18 + ((index * 0.23) % 0.62)
+      const laneOffset = NPC_LANE_OFFSET
       const { position, yaw } = getTrafficPose(curve, phase, direction, laneOffset)
       const body = createKinematicVehicleBody(world, position, TRAFFIC_CAR_COLLIDER, yaw)
       const object = createTrafficCar(index)
       object.position.set(position.x, ROAD_SURFACE_Y, position.z)
       object.rotation.y = yaw
-      const baseSpeed = 0.052 + (index % 3) * 0.011
+      const baseSpeed = 0.072 + (index % 3) * 0.015
       return [{
         object,
         body,
         roadId: road.id,
+        fromPos: from.clone(),
+        toPos: to.clone(),
         curve,
         curveLength,
         phase,
@@ -889,8 +919,35 @@ function createTrafficVehicles(graph: Graph, world: CANNON.World): TrafficVehicl
         currentLaneOffset: laneOffset,
         yaw,
         waitingToRespawn: false,
+        stuckTimer: 0,
       }]
     })
+}
+
+function alignTrafficToDedicatedLanes(
+  vehicles: TrafficVehicle[],
+  routeRoadDirections: ReadonlyMap<string, 1 | -1>,
+) {
+  for (const vehicle of vehicles) {
+    const routeDir = routeRoadDirections.get(vehicle.roadId)
+    if (!routeDir) continue
+    const requiredNpcDir: 1 | -1 = routeDir === 1 ? -1 : 1
+    if (vehicle.direction !== requiredNpcDir) {
+      vehicle.direction = requiredNpcDir
+      vehicle.phase = THREE.MathUtils.clamp(1 - vehicle.phase, 0.16, 0.8)
+      vehicle.currentLaneOffset = vehicle.laneOffset
+      vehicle.currentSpeed = vehicle.baseSpeed
+      vehicle.stuckTimer = 0
+      vehicle.waitingToRespawn = false
+      const pose = getTrafficPose(vehicle.curve, vehicle.phase, vehicle.direction, vehicle.laneOffset)
+      vehicle.body.position.set(pose.position.x, pose.position.y, pose.position.z)
+      vehicle.body.quaternion.setFromAxisAngle(PHYSICS_UP, pose.yaw)
+      vehicle.object.position.set(pose.position.x, ROAD_SURFACE_Y, pose.position.z)
+      vehicle.object.rotation.y = pose.yaw
+      vehicle.object.visible = true
+      vehicle.yaw = pose.yaw
+    }
+  }
 }
 
 function disposeObjectResources(root: THREE.Object3D) {
@@ -966,6 +1023,8 @@ function buildRouteData(
   }
 
   const segments: RouteSegment[] = []
+  const roadDirections = new Map<string, 1 | -1>()
+
   for (let i = 0; i < path.length - 1; i++) {
     const fromId = path[i]
     const toId = path[i + 1]
@@ -975,10 +1034,12 @@ function buildRouteData(
     const pTo = toWorldPosition(graph.intersections, road.to)
     if (!pFrom || !pTo) continue
     const curve = makeRoadCurve(pFrom, pTo, road.id)
+    const isForward = road.from === fromId
+    roadDirections.set(road.id, isForward ? 1 : -1)
     segments.push({
       road,
       curve,
-      isForward: road.from === fromId,
+      isForward,
       length: Math.max(1, curve.getLength()),
     })
   }
@@ -997,31 +1058,33 @@ function buildRouteData(
     return { point, tangent, right }
   }
 
-  // Choose a dedicated off-road curbside pull-over bay near the destination
+  // Always prefer pulling off to the RIGHT (outer side of the Main Car's own Express Lane)
+  // so the Main Car never crosses the center divider or NPC lane.
   const lastSeg = segments[segments.length - 1]
-  const bayBackDist = Math.min(2.4, lastSeg.length * 0.34)
-  const baseBayS = THREE.MathUtils.clamp(1 - bayBackDist / lastSeg.length, 0.54, 0.86)
+  const bayBackDist = Math.min(2.6, lastSeg.length * 0.34)
+  const baseBayS = THREE.MathUtils.clamp(1 - bayBackDist / lastSeg.length, 0.52, 0.84)
   const candidates: Array<{ s: number; side: 1 | -1; offset: number }> = [
     { s: baseBayS, side: 1, offset: PULL_OVER_LATERAL },
-    { s: Math.max(0.42, baseBayS - 0.14), side: 1, offset: PULL_OVER_LATERAL },
-    { s: Math.min(0.88, baseBayS + 0.07), side: 1, offset: PULL_OVER_LATERAL },
-    { s: baseBayS, side: -1, offset: PULL_OVER_LATERAL },
-    { s: Math.max(0.42, baseBayS - 0.14), side: -1, offset: PULL_OVER_LATERAL },
-    { s: baseBayS, side: 1, offset: ROAD_WIDTH / 2 + 0.78 },
+    { s: Math.max(0.42, baseBayS - 0.12), side: 1, offset: PULL_OVER_LATERAL },
+    { s: Math.min(0.87, baseBayS + 0.06), side: 1, offset: PULL_OVER_LATERAL },
+    { s: Math.max(0.36, baseBayS - 0.22), side: 1, offset: PULL_OVER_LATERAL },
+    { s: baseBayS, side: 1, offset: ROAD_WIDTH / 2 + 0.76 },
+    { s: Math.max(0.42, baseBayS - 0.12), side: 1, offset: ROAD_WIDTH / 2 + 0.76 },
+    { s: baseBayS, side: 1, offset: ROAD_WIDTH / 2 + 0.65 },
   ]
 
   const isBayClear = (center: THREE.Vector3, ignoreRoadId: string): boolean => {
     for (const box of buildings) {
       if (
-        center.x > box.minX - 0.55
-        && center.x < box.maxX + 0.55
-        && center.z > box.minZ - 0.55
-        && center.z < box.maxZ + 0.55
+        center.x > box.minX - 0.5
+        && center.x < box.maxX + 0.5
+        && center.z > box.minZ - 0.5
+        && center.z < box.maxZ + 0.5
       ) {
         return false
       }
     }
-    const minOtherRoadDistSq = (ROAD_WIDTH / 2 + 0.75) ** 2
+    const minOtherRoadDistSq = (ROAD_WIDTH / 2 + 0.7) ** 2
     for (const road of roadSamples) {
       if (road.roadId === ignoreRoadId) continue
       for (const pt of road.points) {
@@ -1058,7 +1121,6 @@ function buildRouteData(
     lateralOffset: chosenCandidate.offset,
   }
 
-  // Build lane-aligned waypoints along all segments, transitioning into the pull-over bay at the end
   const rawPoints: THREE.Vector3[] = []
   const pushPoint = (pt: THREE.Vector3) => {
     const clean = new THREE.Vector3(pt.x, ROAD_SURFACE_Y, pt.z)
@@ -1075,13 +1137,12 @@ function buildRouteData(
     for (let k = 0; k <= steps; k++) {
       const s = THREE.MathUtils.lerp(startS, endS, k / steps)
       const { point, right } = sampleSeg(seg, s)
-      pushPoint(point.addScaledVector(right, LANE_OFFSET))
+      pushPoint(point.addScaledVector(right, MAIN_LANE_OFFSET))
     }
   }
 
-  // Final segment: drive in right lane until pull-over start, then smoothly S-curve into bay
   const lastStartS = segments.length === 1 ? 0.04 : 0.1
-  const pullSpanS = Math.min(0.45, 4.0 / lastSeg.length)
+  const pullSpanS = Math.min(0.45, 3.8 / lastSeg.length)
   const sPullStart = Math.max(lastStartS + 0.04, chosenCandidate.s - pullSpanS)
   const straightenSpanS = Math.min(0.08, 0.55 / lastSeg.length)
   const sBayEntry = Math.max(sPullStart + 0.04, chosenCandidate.s - straightenSpanS)
@@ -1091,7 +1152,7 @@ function buildRouteData(
     for (let k = 0; k <= laneSteps; k++) {
       const s = THREE.MathUtils.lerp(lastStartS, sPullStart, k / laneSteps)
       const { point, right } = sampleSeg(lastSeg, s)
-      pushPoint(point.addScaledVector(right, LANE_OFFSET))
+      pushPoint(point.addScaledVector(right, MAIN_LANE_OFFSET))
     }
   }
 
@@ -1102,11 +1163,10 @@ function buildRouteData(
     const smooth = alpha * alpha * (3 - 2 * alpha)
     const s = THREE.MathUtils.lerp(sPullStart, sBayEntry, alpha)
     const { point, right } = sampleSeg(lastSeg, s)
-    const lateral = THREE.MathUtils.lerp(LANE_OFFSET, targetSignedOffset, smooth)
+    const lateral = THREE.MathUtils.lerp(MAIN_LANE_OFFSET, targetSignedOffset, smooth)
     pushPoint(point.addScaledVector(right, lateral))
   }
 
-  // Final straightening point centered inside the pull-over bay
   pushPoint(pullOverBay.center)
 
   if (rawPoints.length < 2) return null
@@ -1115,6 +1175,7 @@ function buildRouteData(
     curve,
     totalLength: Math.max(1, curve.getLength()),
     pullOverBay,
+    roadDirections,
   }
 }
 
@@ -1264,7 +1325,6 @@ function resolveDroneCameraPosition(
   const insideBox = findContainingBuilding(out, buildings)
   if (!initialHit && !insideBox) return out
 
-  // Prefer pulling closer along the unobstructed street corridor with slight elevation
   if (initialHit && initialHit.t > 0.42) {
     const safeT = Math.max(0.38, initialHit.t - 0.08)
     scratch.lerpVectors(anchor, desired, safeT)
@@ -1275,7 +1335,6 @@ function resolveDroneCameraPosition(
     }
   }
 
-  // Otherwise climb smoothly above the obstructing building(s) like a drone
   let climbY = Math.max(
     desired.y,
     (insideBox?.maxY ?? 0) + 1.2,
@@ -1452,7 +1511,7 @@ export function CityMap({
     scene.add(grid)
 
     const junctionPadMaterial = new THREE.MeshStandardMaterial({
-      color: 0x222b35,
+      color: 0x1f2833,
       roughness: 0.9,
       metalness: 0.08,
     })
@@ -1461,8 +1520,7 @@ export function CityMap({
       const position = toWorldPosition(intersections, node.id)
       if (!position) continue
 
-      // Seamless asphalt intersection disc
-      const pad = new THREE.Mesh(new THREE.CircleGeometry(ROAD_WIDTH * 0.62, 24), junctionPadMaterial)
+      const pad = new THREE.Mesh(new THREE.CircleGeometry(ROAD_WIDTH * 0.6, 24), junctionPadMaterial)
       pad.rotation.x = -Math.PI / 2
       pad.position.set(position.x, ROAD_SURFACE_Y + 0.003, position.z)
       pad.receiveShadow = true
@@ -1576,7 +1634,7 @@ export function CityMap({
     roadSamplesRef.current = sampleRoadCurves(graph.intersections, graph.roads)
   }, [graph])
 
-  // Effect 3: Build traffic vehicles when graph changes
+  // Effect 3: Build NPC traffic vehicles in dedicated NPC lanes when graph changes
   useEffect(() => {
     const scene = sceneRef.current
     const world = physicsWorldRef.current
@@ -1587,7 +1645,8 @@ export function CityMap({
       world.removeBody(vehicle.body)
       disposeObjectResources(vehicle.object)
     }
-    trafficVehiclesRef.current = createTrafficVehicles(graph, world)
+    const routeDirs = routeDataRef.current?.roadDirections ?? new Map<string, 1 | -1>()
+    trafficVehiclesRef.current = createTrafficVehicles(graph, world, routeDirs)
     for (const vehicle of trafficVehiclesRef.current) scene.add(vehicle.object)
 
     return () => {
@@ -1600,7 +1659,7 @@ export function CityMap({
     }
   }, [graph])
 
-  // Effect 4: Build lane-aligned route curve, curbside destination pull-over bay, and main vehicle physics body
+  // Effect 4: Build dedicated Express Lane route, curbside pull-over bay, and keep NPCs in separate lane
   useEffect(() => {
     const scene = sceneRef.current
     const world = physicsWorldRef.current
@@ -1628,6 +1687,11 @@ export function CityMap({
     const routeData = buildRouteData(graph, path, edges, buildingBoundsRef.current, roadSamplesRef.current)
     routeDataRef.current = routeData
 
+    if (routeData) {
+      // Ensure every NPC car on any route road runs strictly in the separate opposite lane
+      alignTrafficToDedicatedLanes(trafficVehiclesRef.current, routeData.roadDirections)
+    }
+
     if (routeChanged) {
       routeKeyRef.current = nextRouteKey
       progressRef.current = 0
@@ -1643,22 +1707,6 @@ export function CityMap({
         const body = createMainVehicleBody(world, routeData.curve)
         mainVehicleBodyRef.current = body
         previousVehiclePositionRef.current.set(body.position.x, body.position.y, body.position.z)
-
-        // Ensure no traffic car spawns right on top of the main car at route start
-        const startPos = routeData.curve.getPointAt(0)
-        for (const vehicle of trafficVehiclesRef.current) {
-          const dx = vehicle.body.position.x - startPos.x
-          const dz = vehicle.body.position.z - startPos.z
-          if (dx * dx + dz * dz < 16) {
-            vehicle.phase = 0.14 + ((vehicle.phase + 0.45) % 0.72)
-            const pose = getTrafficPose(vehicle.curve, vehicle.phase, vehicle.direction, vehicle.laneOffset)
-            vehicle.body.position.set(pose.position.x, pose.position.y, pose.position.z)
-            vehicle.body.quaternion.setFromAxisAngle(PHYSICS_UP, pose.yaw)
-            vehicle.object.position.set(pose.position.x, ROAD_SURFACE_Y, pose.position.z)
-            vehicle.object.rotation.y = pose.yaw
-            vehicle.yaw = pose.yaw
-          }
-        }
       }
 
       const routeColor = emergencyModeRef.current ? 0xff315f : 0x00e9ff
@@ -1703,7 +1751,7 @@ export function CityMap({
     }
   }, [graph, path, edges, altPath, altEdges])
 
-  // Effect 5: Update road, route, bay, and car colors on mode/selection changes
+  // Effect 5: Update road, route, and car colors on mode/selection changes
   useEffect(() => {
     const scene = sceneRef.current
     if (!scene) return
@@ -1752,7 +1800,7 @@ export function CityMap({
     }
   }, [graph.roads, path, edges, altEdges, selectedRoadId, emergencyMode])
 
-  // Effect 6: Main animation loop — collision-free traffic AI, curbside arrival, building-safe drone camera
+  // Effect 6: Main animation loop — fast Express Lane driving, deadlock-free NPC lane AI, building-safe drone camera
   useEffect(() => {
     let frameId = 0
     let lastTime = 0
@@ -1766,7 +1814,7 @@ export function CityMap({
     const side = new THREE.Vector3()
     const nextDirection = new THREE.Vector3()
     const cameraDirection = new THREE.Vector3(1, 0, 0)
-    const cameraHeight = new THREE.Vector3(0, 4.1, 0)
+    const cameraHeight = new THREE.Vector3(0, 4.2, 0)
     const lookHeight = new THREE.Vector3(0, 0.85, 0)
     const mainPos = new THREE.Vector3()
     const trafficForward = new THREE.Vector3()
@@ -1794,44 +1842,20 @@ export function CityMap({
 
       if (routeData && carObject && activeCamera && activeComposer) {
         const { curve: routeCurve, totalLength } = routeData
-        const routeDuration = Math.max(14, totalLength * 0.58) / VEHICLE_SPEED_MULTIPLIER
+        // Faster express speed (scales smoothly with VEHICLE_SPEED_MULTIPLIER = 2.25)
+        const routeDuration = Math.max(7.2, totalLength * 0.36) / VEHICLE_SPEED_MULTIPLIER
         const currentProgress = progressRef.current
-        const currentPoint = routeCurve.getPointAt(currentProgress)
-        const currentTangent = routeCurve.getTangentAt(currentProgress)
-        mainDirection.set(currentTangent.x, 0, currentTangent.z)
-        if (mainDirection.lengthSq() < 1e-6) mainDirection.set(1, 0, 0)
-        else mainDirection.normalize()
 
-        const mainRightX = -mainDirection.z
-        const mainRightZ = mainDirection.x
-
-        // Compute adaptive speed: smooth arrival braking + forward collision avoidance
-        let targetSpeedFactor = 1
+        // Main car has dedicated express-lane right-of-way: only slows smoothly for final bay entry
+        let targetSpeedFactor = isEmergency ? 1.25 : 1.0
         const remainingDist = (1 - currentProgress) * totalLength
-        if (remainingDist < 5.0) {
-          targetSpeedFactor = Math.min(targetSpeedFactor, THREE.MathUtils.clamp(remainingDist / 5.0, 0.16, 1))
-        }
-
-        if (currentProgress < 0.999) {
-          for (const vehicle of trafficVehicles) {
-            if (vehicle.waitingToRespawn) continue
-            const dx = vehicle.body.position.x - currentPoint.x
-            const dz = vehicle.body.position.z - currentPoint.z
-            const forwardProj = dx * mainDirection.x + dz * mainDirection.z
-            const lateralProj = Math.abs(dx * mainRightX + dz * mainRightZ)
-            if (forwardProj > 0.15 && forwardProj < 4.4 && lateralProj < 1.15) {
-              if (forwardProj < 2.25) {
-                targetSpeedFactor = 0
-              } else {
-                targetSpeedFactor = Math.min(targetSpeedFactor, (forwardProj - 2.25) / 2.15)
-              }
-            }
-          }
-        } else {
+        if (currentProgress >= 0.999) {
           targetSpeedFactor = 0
+        } else if (remainingDist < 4.0) {
+          targetSpeedFactor = Math.min(targetSpeedFactor, THREE.MathUtils.clamp(remainingDist / 4.0, 0.22, 1))
         }
 
-        const speedEaseRate = targetSpeedFactor < mainSpeedFactorRef.current ? 10.0 : 4.2
+        const speedEaseRate = targetSpeedFactor < mainSpeedFactorRef.current ? 8.5 : 5.5
         mainSpeedFactorRef.current += (targetSpeedFactor - mainSpeedFactorRef.current) * (1 - Math.exp(-delta * speedEaseRate))
 
         if (progressRef.current < 1) {
@@ -1881,7 +1905,6 @@ export function CityMap({
         carObject.rotation.y = desiredYaw
         mainPos.set(position.x, ROAD_SURFACE_Y, position.z)
 
-        // Wheel spin & steering angle
         if (mainParked) {
           for (const wheel of frontWheelGroupsRef.current) {
             wheel.rotation.y += (0 - wheel.rotation.y) * (1 - Math.exp(-delta * 6))
@@ -1912,7 +1935,6 @@ export function CityMap({
           motionBlurGroup.visible = isMoving
         }
         if (tailLightMaterialRef.current) {
-          // Brighter brake/parked lights when slowing or parked in bay
           tailLightMaterialRef.current.emissiveIntensity = mainParked || mainSpeedFactorRef.current < 0.45 ? 3.4 : 1.8
         }
 
@@ -1920,14 +1942,13 @@ export function CityMap({
           cameraDirection.copy(mainDirection)
           hasCameraDirection = true
         } else {
-          cameraDirection.lerp(mainDirection, 1 - Math.exp(-delta * 2.0)).normalize()
+          cameraDirection.lerp(mainDirection, 1 - Math.exp(-delta * 2.6)).normalize()
         }
 
         side.set(-cameraDirection.z, 0, cameraDirection.x)
         cameraAnchor.set(mainPos.x, mainPos.y + 1.15, mainPos.z)
 
         if (mainParked) {
-          // Elevated 3/4 view showing the car parked cleanly off the main road while traffic passes
           desiredPosition
             .copy(mainPos)
             .addScaledVector(cameraDirection, -6.8)
@@ -1946,14 +1967,14 @@ export function CityMap({
 
         resolveDroneCameraPosition(cameraAnchor, desiredPosition, buildings, resolvedPosition, cameraScratch)
 
-        const cameraEase = 1 - Math.exp(-delta * 2.5)
+        const cameraEase = 1 - Math.exp(-delta * 3.0)
         activeCamera.position.lerp(resolvedPosition, cameraEase)
         enforceCameraOutsideBuildings(cameraAnchor, activeCamera.position, buildings)
         cameraTarget.lerp(desiredLookAt, cameraEase)
         activeCamera.lookAt(cameraTarget)
 
         if (activeBlurPass) {
-          activeBlurPass.uniforms['uStrength'].value = isMoving ? 0.002 : 0
+          activeBlurPass.uniforms['uStrength'].value = isMoving ? 0.0026 : 0
         }
       } else if (activeCamera && activeComposer) {
         if (carRef.current) carRef.current.visible = false
@@ -1969,18 +1990,19 @@ export function CityMap({
         if (activeBlurPass) activeBlurPass.uniforms['uStrength'].value = 0
       }
 
-      // Update traffic vehicles with collision avoidance, intersection yielding, and clean respawns
+      // Update NPC traffic in their dedicated separate lane (never blocking the Main Car)
+      const routeRoadDirs = routeData?.roadDirections
       for (let i = 0; i < trafficVehicles.length; i++) {
         const vehicle = trafficVehicles[i]
 
         if (vehicle.waitingToRespawn) {
-          const spawnPose = getTrafficPose(vehicle.curve, 0.04, vehicle.direction, vehicle.laneOffset)
+          const spawnPose = getTrafficPose(vehicle.curve, 0.1, vehicle.direction, vehicle.laneOffset)
           let clearToSpawn = true
 
           if (mainActiveOnRoad) {
             const dx = mainPos.x - spawnPose.position.x
             const dz = mainPos.z - spawnPose.position.z
-            if (dx * dx + dz * dz < 16) clearToSpawn = false
+            if (dx * dx + dz * dz < 20) clearToSpawn = false
           }
 
           if (clearToSpawn) {
@@ -1989,7 +2011,7 @@ export function CityMap({
               const other = trafficVehicles[j]
               const dx = other.body.position.x - spawnPose.position.x
               const dz = other.body.position.z - spawnPose.position.z
-              if (dx * dx + dz * dz < 12) {
+              if (dx * dx + dz * dz < 14) {
                 clearToSpawn = false
                 break
               }
@@ -1997,10 +2019,11 @@ export function CityMap({
           }
 
           if (clearToSpawn) {
-            vehicle.phase = 0.04
-            vehicle.currentSpeed = vehicle.baseSpeed * 0.5
+            vehicle.phase = 0.1
+            vehicle.currentSpeed = vehicle.baseSpeed * 0.7
             vehicle.currentLaneOffset = vehicle.laneOffset
             vehicle.waitingToRespawn = false
+            vehicle.stuckTimer = 0
             vehicle.yaw = spawnPose.yaw
             vehicle.body.position.set(spawnPose.position.x, spawnPose.position.y, spawnPose.position.z)
             vehicle.body.velocity.set(0, 0, 0)
@@ -2018,74 +2041,75 @@ export function CityMap({
 
         let targetSpeed = vehicle.baseSpeed
         let targetLaneOffset = vehicle.laneOffset
+        const isOnRouteRoad = Boolean(routeRoadDirs?.has(vehicle.roadId))
 
-        // Yield to active main car (parked car in curbside bay is off-road and does not block traffic)
+        // At crossing intersections, NPCs yield strictly BEFORE entering the junction (never inside it)
         if (mainActiveOnRoad) {
-          const dx = mainPos.x - currentPose.position.x
-          const dz = mainPos.z - currentPose.position.z
-          const dist = Math.hypot(dx, dz)
-          const forwardProj = dx * trafficForward.x + dz * trafficForward.z
-          const lateralProj = Math.abs(dx * trafficRight.x + dz * trafficRight.z)
-          const headingDot = mainDirection.x * trafficForward.x + mainDirection.z * trafficForward.z
+          const endJunction = vehicle.direction === 1 ? vehicle.toPos : vehicle.fromPos
+          const mainDistToJunction = Math.hypot(mainPos.x - endJunction.x, mainPos.z - endJunction.z)
+          const mainDistToNpc = Math.hypot(mainPos.x - currentPose.position.x, mainPos.z - currentPose.position.z)
 
-          if (forwardProj > -0.35 && forwardProj < 5.0 && lateralProj < 1.35) {
-            // Main car is directly ahead or crossing in front
-            if (forwardProj < 2.6) {
-              targetSpeed = 0
-            } else {
-              targetSpeed = Math.min(targetSpeed, vehicle.baseSpeed * ((forwardProj - 2.6) / 2.4))
-            }
-          } else if (dist < 4.5 && Math.abs(headingDot) < 0.65 && forwardProj > -0.5) {
-            // Intersection cross-traffic yields to main car
+          // Wait behind the stop line (phase 0.68..0.80) if main car is approaching this junction
+          if (!isOnRouteRoad && vehicle.phase >= 0.66 && vehicle.phase <= 0.8 && mainDistToJunction < 7.8) {
             targetSpeed = 0
+          } else if (!isOnRouteRoad && mainDistToNpc < 4.6) {
+            const dx = mainPos.x - currentPose.position.x
+            const dz = mainPos.z - currentPose.position.z
+            const forwardProj = dx * trafficForward.x + dz * trafficForward.z
+            const lateralProj = Math.abs(dx * trafficRight.x + dz * trafficRight.z)
+            const headingDot = mainDirection.x * trafficForward.x + mainDirection.z * trafficForward.z
+            // Only brake if main car is directly crossing in front of this NPC (and not behind it)
+            if (forwardProj > 0.4 && forwardProj < 4.2 && lateralProj < 1.35 && Math.abs(headingDot) < 0.72) {
+              targetSpeed = 0
+            }
           }
 
-          if (isEmergency && dist < 7.2 && lateralProj < 2.2) {
-            // Pull toward outer curb and yield for emergency vehicle
-            targetLaneOffset = vehicle.laneOffset + 0.36
-            targetSpeed = Math.min(targetSpeed, vehicle.baseSpeed * 0.15)
-          } else if (forwardProj < 0 && forwardProj > -6.0 && lateralProj < 1.1 && headingDot > 0.55) {
-            // Main car approaching from behind in same lane: keep smooth flow or shift slightly right
-            targetLaneOffset = vehicle.laneOffset + 0.28
+          if (isEmergency && mainDistToNpc < 6.5) {
+            targetLaneOffset = vehicle.laneOffset + 0.25
           }
         }
 
-        // Check against all other traffic vehicles for safe spacing & intersection yielding
+        // Safe spacing & deadlock-free yielding against other NPC cars
         for (let j = 0; j < trafficVehicles.length; j++) {
           if (i === j || trafficVehicles[j].waitingToRespawn) continue
           const other = trafficVehicles[j]
           const dx = other.body.position.x - currentPose.position.x
           const dz = other.body.position.z - currentPose.position.z
           const dist = Math.hypot(dx, dz)
-          if (dist > 4.5) continue
+          if (dist > 4.2) continue
 
           const forwardProj = dx * trafficForward.x + dz * trafficForward.z
           const lateralProj = Math.abs(dx * trafficRight.x + dz * trafficRight.z)
           otherForward.set(Math.cos(other.yaw), 0, -Math.sin(other.yaw))
           const headingDot = otherForward.x * trafficForward.x + otherForward.z * trafficForward.z
 
-          if (forwardProj > 0 && forwardProj < 3.4 && lateralProj < 1.0 && headingDot > 0.4) {
-            // Same-lane following distance
-            if (forwardProj < 2.0) {
+          if (forwardProj > 0 && forwardProj < 3.2 && lateralProj < 0.9 && headingDot > 0.45) {
+            if (forwardProj < 1.9) {
               targetSpeed = 0
             } else {
               targetSpeed = Math.min(targetSpeed, other.currentSpeed)
             }
-          } else if (dist < 3.4 && forwardProj > -0.35 && Math.abs(headingDot) < 0.65) {
-            // Crossing intersection: yield if other vehicle is further ahead or has priority index
-            if (forwardProj > 0.25 || (Math.abs(forwardProj) <= 0.25 && i > j)) {
-              targetSpeed = 0
-            }
+          } else if (dist < 3.2 && forwardProj > 0.2 && Math.abs(headingDot) < 0.65 && i > j) {
+            targetSpeed = 0
           }
         }
 
-        const speedEase = targetSpeed < vehicle.currentSpeed ? 9.5 : 4.0
+        // Anti-deadlock failsafe: an NPC never freezes permanently
+        if (targetSpeed < 0.005) {
+          vehicle.stuckTimer += delta
+          if (vehicle.stuckTimer > 1.6) {
+            targetSpeed = vehicle.baseSpeed * 0.85
+          }
+        } else {
+          vehicle.stuckTimer = Math.max(0, vehicle.stuckTimer - delta * 2)
+        }
+
+        const speedEase = targetSpeed < vehicle.currentSpeed ? 10.0 : 4.5
         vehicle.currentSpeed += (targetSpeed - vehicle.currentSpeed) * (1 - Math.exp(-delta * speedEase))
         vehicle.currentLaneOffset += (targetLaneOffset - vehicle.currentLaneOffset) * (1 - Math.exp(-delta * 4.5))
 
         const nextPhase = vehicle.phase + delta * vehicle.currentSpeed
-        if (nextPhase >= 0.96) {
-          // Cleanly park off-world until road start is clear (prevents cross-city jump collisions)
+        if (nextPhase >= 0.94) {
           vehicle.waitingToRespawn = true
           vehicle.object.visible = false
           vehicle.body.position.set(0, -50, 0)
