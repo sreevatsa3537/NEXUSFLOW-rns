@@ -93,6 +93,44 @@ body {
   background-size: 40px 40px;
 }
 
+.landing-grid {
+  background-color: #060a12;
+  background-image:
+    radial-gradient(ellipse 70% 50% at 50% 0%, rgba(0, 240, 255, 0.08), transparent 65%),
+    radial-gradient(ellipse 50% 45% at 85% 95%, rgba(16, 185, 129, 0.07), transparent 70%),
+    linear-gradient(rgba(0, 240, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 240, 255, 0.03) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+}
+
+/* ─── React Bits Keyframes (StarBorder & ShinyText) ─── */
+@keyframes star-movement-bottom {
+  0%   { transform: translate(0%, 0%); opacity: 1; }
+  100% { transform: translate(-100%, 0%); opacity: 0; }
+}
+
+@keyframes star-movement-top {
+  0%   { transform: translate(0%, 0%); opacity: 1; }
+  100% { transform: translate(100%, 0%); opacity: 0; }
+}
+
+@keyframes shine {
+  0%   { background-position: 100%; }
+  100% { background-position: -100%; }
+}
+
+.animate-star-movement-bottom {
+  animation: star-movement-bottom linear infinite alternate;
+}
+
+.animate-star-movement-top {
+  animation: star-movement-top linear infinite alternate;
+}
+
+.animate-shine {
+  animation: shine 4s linear infinite;
+}
+
 .three-city-world {
   position: absolute;
   inset: 0;

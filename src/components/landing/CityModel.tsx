@@ -69,12 +69,12 @@ function createParticleBuffers(width: number, height: number): ParticleBuffers {
   const maskContext = mask.getContext('2d')
   if (!maskContext) throw new Error('Unable to create the NEXUSFLOW particle mask')
 
-  let fontSize = Math.min(154, width * 0.12, height * 0.2)
+  let fontSize = Math.min(138, width * 0.11, height * 0.17)
   maskContext.font = `700 ${fontSize}px "Space Grotesk", Arial, sans-serif`
   let wordWidth = maskContext.measureText('NEXUSFLOW').width
   let logoSize = fontSize * 0.72
   let gap = fontSize * 0.22
-  const fit = Math.min(1, width * 0.9 / (wordWidth + logoSize + gap))
+  const fit = Math.min(1, width * 0.88 / (wordWidth + logoSize + gap))
   fontSize *= fit
   maskContext.font = `700 ${fontSize}px "Space Grotesk", Arial, sans-serif`
   wordWidth = maskContext.measureText('NEXUSFLOW').width
@@ -83,7 +83,7 @@ function createParticleBuffers(width: number, height: number): ParticleBuffers {
 
   const groupWidth = logoSize + gap + wordWidth
   const left = (width - groupWidth) / 2
-  const centerY = height * 0.44
+  const centerY = height * (width < 640 ? 0.24 : 0.31)
   const logoCenterX = left + logoSize / 2
   const logoCenterY = centerY
   const logoLeft = left
@@ -123,14 +123,14 @@ function createParticleBuffers(width: number, height: number): ParticleBuffers {
   const colors: number[] = []
   const boundsHeight = Math.max(logoSize, fontSize * 1.2)
   const sampleStep = Math.max(2.4, Math.min(3.2, width / 400))
-  const image = maskContext.getImageData(
-    Math.max(0, Math.floor(left - 2)),
-    Math.max(0, Math.floor(centerY - boundsHeight / 2 - 2)),
-    Math.min(mask.width, Math.ceil(groupWidth + 4)),
-    Math.min(mask.height, Math.ceil(boundsHeight + 4)),
-  )
   const sampleLeft = Math.max(0, Math.floor(left - 2))
   const sampleTop = Math.max(0, Math.floor(centerY - boundsHeight / 2 - 2))
+  const image = maskContext.getImageData(
+    sampleLeft,
+    sampleTop,
+    Math.min(mask.width - sampleLeft, Math.ceil(groupWidth + 4)),
+    Math.min(mask.height - sampleTop, Math.ceil(boundsHeight + 4)),
+  )
   const seed = { value: 0 }
 
   for (let y = sampleTop; y < sampleTop + image.height; y += sampleStep) {

@@ -8,19 +8,28 @@ import { Hero } from './components/landing/Hero'
 import { MiniCityBackground } from './components/landing/MiniCityBackground'
 import { RouteDialog } from './components/landing/RouteDialog'
 import { SimulationScreen } from './components/SimulationScreen'
+import { ClickSpark } from './components/ui/ClickSpark'
 
 function LandingScreen({
   onLaunch,
+  onQuickStart,
   isRebuilding,
 }: {
   onLaunch: () => void
+  onQuickStart: (start: string, destination: string) => void
   isRebuilding: boolean
 }) {
   return (
-    <div className="relative w-full h-screen overflow-hidden">
-      <MiniCityBackground rebuilding={isRebuilding} />
-      <Hero onLaunch={onLaunch} isLaunching={isRebuilding} />
-    </div>
+    <ClickSpark sparkColor="#00F0FF" sparkSize={11} sparkRadius={22} sparkCount={10} duration={420}>
+      <div className="landing-grid relative h-dvh w-full overflow-hidden">
+        <MiniCityBackground rebuilding={isRebuilding} />
+        <Hero
+          onLaunch={onLaunch}
+          onQuickStart={onQuickStart}
+          isLaunching={isRebuilding}
+        />
+      </div>
+    </ClickSpark>
   )
 }
 
@@ -37,7 +46,19 @@ function App() {
     launchTimerRef.current = window.setTimeout(() => {
       setRouteDialogOpen(true)
       launchTimerRef.current = null
-    }, 1000)
+    }, 650)
+  }, [])
+
+  const handleQuickStart = useCallback((start: string, destination: string) => {
+    if (launchTimerRef.current !== null) window.clearTimeout(launchTimerRef.current)
+    setRoute({ start, destination })
+    setIsRebuilding(true)
+    launchTimerRef.current = window.setTimeout(() => {
+      setRouteDialogOpen(false)
+      setInSimulation(true)
+      setIsRebuilding(false)
+      launchTimerRef.current = null
+    }, 600)
   }, [])
 
   const handleRouteSubmit = useCallback((start: string, destination: string) => {
@@ -76,6 +97,7 @@ function App() {
           >
             <LandingScreen
               onLaunch={handleLaunch}
+              onQuickStart={handleQuickStart}
               isRebuilding={isRebuilding}
             />
           </motion.div>
